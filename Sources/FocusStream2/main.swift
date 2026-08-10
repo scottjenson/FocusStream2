@@ -1,0 +1,381 @@
+// Phase 0 spike — see PHASES.md.
+//
+// Goal: prove NSWorkspace (frontmost app + window title) and a global
+// CGEventTap (key/click/scroll counts) can be joined into one coherent
+// record, with acceptable permission-prompt behavior. No storage, no UI —
+// stdout only. Throwaway by design; not meant to survive into Phase 1.
+
+import AppKit
+import ApplicationServices
+
+print("[NC capture] Phase 0 spike starting")
+
+// MARK: - Permission checks
+
+func checkAccessibilityPermission() -> Bool {
+    let trusted = AXIsProcessTrusted()
+    print("[NC capture] Accessibility trusted: \(trusted)")
+    if !trusted {
+        // Prompts the user via a system dialog and adds this binary to
+        // System Settings > Privacy & Security > Accessibility.
+        let options: NSDictionary = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        _ = AXIsProcessTrustedWithOptions(options)
+    }
+    return trusted
+}
+
+func checkInputMonitoringPermission() -> Bool {
+    // CGPreflightListenEventAccess checks without prompting;
+    // CGRequestListenEventAccess prompts if not yet granted/denied.
+    let granted = CGPreflightListenEventAccess()
+    print("[NC capture] Input Monitoring granted: \(granted)")
+    if !granted {
+        _ = CGRequestListenEventAccess()
+    }
+    return granted
+}
+
+// MARK: - Frontmost app + window/title watcher
+//
+// Two different signals, deliberately not unified (see DECISIONS.md,
+// "In-app window/title watching: native apps only, never Chrome tabs"):
+//   1. App-focus (NSWorkspace) — fires on app-to-app switches only. Cheap,
+//      always logged for every app including browsers.
+//   2. Window/title-change (AXObserver + poll fallback) — fires on in-app
+//      document/window switches (Preview image, TextEdit file, ...). Only
+//      attached for non-browser apps. Chrome/Safari keep the coarse
+//      app-focus signal only; their real document identity (URL, tabId)
+//      belongs to the Chrome extension, not this layer.
+
+final class FrontmostWatcher {
+    // Bundle IDs where document identity is owned elsewhere (the Chrome
+    // extension) — never AX-title-watch these, even coarsely.
+    static let browserBundleIds: Set<String> = [
+        "com.google.Chrome",
+        "com.apple.Safari",
+        "org.mozilla.firefox",
+        "com.microsoft.edgemac",
+    ]
+
+    private var workspaceObserver: NSObjectProtocol?
+    private var windowWatcher: WindowTitleWatcher?
+    private var pollTimer: Timer?
+    private var lastPolledTitle: String?
+
+    // Called with the outgoing app's name right before switching focus, so
+    // whatever activity accrued in the tail of the current heartbeat window
+    // gets flushed instead of silently lost when the next 10s timer never
+    // gets a chance to fire (see DECISIONS.md, "Heartbeat flush on
+    // app-switch").
+    var onBeforeFocusChange: ((String) -> Void)?
+    private var lastFrontmostName: String?
+
+    func start() {
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.handleFrontmostChanged(app: app, initial: false)
+        }
+
+        // Log whatever is frontmost at launch too, not just future switches.
+        if let app = NSWorkspace.shared.frontmostApplication {
+            handleFrontmostChanged(app: app, initial: true)
+        }
+    }
+
+    private func handleFrontmostChanged(app: NSRunningApplication, initial: Bool) {
+        if !initial, let outgoingName = lastFrontmostName {
+            onBeforeFocusChange?(outgoingName)
+        }
+
+        let name = app.localizedName ?? "?"
+        lastFrontmostName = name
+        let bundleId = app.bundleIdentifier ?? "?"
+        let title = Self.frontmostWindowTitle(pid: app.processIdentifier) ?? "(no title)"
+        let tag = initial ? "app-focus (initial)" : "app-focus"
+        print("[NC capture] \(tag) name=\(name) bundleId=\(bundleId) title=\(title) ts=\(Self.nowMs())")
+
+        // Tear down any in-app watcher from the previous frontmost app.
+        windowWatcher = nil
+        pollTimer?.invalidate()
+        pollTimer = nil
+        lastPolledTitle = nil
+
+        guard !Self.browserBundleIds.contains(bundleId) else {
+            // Browsers: app-focus only, per DECISIONS.md. No window/title
+            // watching — that's the Chrome extension's job, with real
+            // URL/tabId fidelity this layer can't match.
+            return
+        }
+
+        lastPolledTitle = title
+        let watcher = WindowTitleWatcher(pid: app.processIdentifier)
+        watcher.onTitleChanged = { [weak self] newTitle, path in
+            guard let self = self, newTitle != self.lastPolledTitle else { return }
+            self.lastPolledTitle = newTitle
+            let pathSuffix = path.map { " path=\($0)" } ?? ""
+            print("[NC capture] doc-focus name=\(name) bundleId=\(bundleId) title=\(newTitle)\(pathSuffix) ts=\(Self.nowMs())")
+        }
+        watcher.start()
+        windowWatcher = watcher
+
+        // Poll fallback — catches apps that don't emit AX notifications
+        // reliably (title-only changes, some Electron apps, etc).
+        let pid = app.processIdentifier
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            guard let current = Self.frontmostWindowTitle(pid: pid), current != self.lastPolledTitle else { return }
+            self.lastPolledTitle = current
+            let path = Self.frontmostWindowDocumentPath(pid: pid)
+            let pathSuffix = path.map { " path=\($0)" } ?? ""
+            print("[NC capture] doc-focus (poll) name=\(name) bundleId=\(bundleId) title=\(current)\(pathSuffix) ts=\(Self.nowMs())")
+        }
+    }
+
+    static func frontmostWindowTitle(pid: pid_t) -> String? {
+        let appElement = AXUIElementCreateApplication(pid)
+        var windowRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowRef)
+        guard err == .success, let window = windowRef else { return nil }
+
+        var titleRef: CFTypeRef?
+        let titleErr = AXUIElementCopyAttributeValue(window as! AXUIElement, kAXTitleAttribute as CFString, &titleRef)
+        guard titleErr == .success, let title = titleRef as? String else { return nil }
+        return title
+    }
+
+    // AXDocument — a standard NSAccessibility window attribute that
+    // NSDocument-based apps (TextEdit, Preview, ...) populate with a
+    // file:// URL string. Not guaranteed present on every app; callers
+    // must treat nil as "no path available," not an error.
+    static func frontmostWindowDocumentPath(pid: pid_t) -> String? {
+        let appElement = AXUIElementCreateApplication(pid)
+        var windowRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowRef)
+        guard err == .success, let window = windowRef else { return nil }
+        return documentPath(of: window as! AXUIElement)
+    }
+
+    static func documentPath(of window: AXUIElement) -> String? {
+        var docRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &docRef)
+        guard err == .success, let urlString = docRef as? String else { return nil }
+        return urlString
+    }
+
+    static func nowMs() -> Int64 {
+        Int64(Date().timeIntervalSince1970 * 1000)
+    }
+}
+
+// MARK: - In-app window/title watcher (non-browser apps only)
+//
+// AXObserver on a single app's PID, watching for the focused window
+// changing (switching documents/windows within the app) or that window's
+// title changing (e.g. an untitled document being saved with a name).
+// Scoped to one app at a time; FrontmostWatcher tears this down and
+// recreates it whenever the frontmost app changes.
+
+final class WindowTitleWatcher {
+    private let pid: pid_t
+    private var axObserver: AXObserver?
+    private var appElement: AXUIElement?
+    var onTitleChanged: ((String, String?) -> Void)?
+
+    init(pid: pid_t) {
+        self.pid = pid
+    }
+
+    func start() {
+        let appElement = AXUIElementCreateApplication(pid)
+        self.appElement = appElement
+
+        var observer: AXObserver?
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+
+        let callback: AXObserverCallback = { _, element, notification, refcon in
+            guard let refcon = refcon else { return }
+            let watcher = Unmanaged<WindowTitleWatcher>.fromOpaque(refcon).takeUnretainedValue()
+            watcher.handleNotification(element: element)
+        }
+
+        let err = AXObserverCreate(pid, callback, &observer)
+        guard err == .success, let observer = observer else {
+            print("[NC capture] WindowTitleWatcher: failed to create AXObserver for pid=\(pid) err=\(err.rawValue)")
+            return
+        }
+        self.axObserver = observer
+
+        // Watch the app element for focused-window changes, and register
+        // for title changes on whatever window is focused right now.
+        AXObserverAddNotification(observer, appElement, kAXFocusedWindowChangedNotification as CFString, selfPtr)
+        if let window = Self.focusedWindow(of: appElement) {
+            AXObserverAddNotification(observer, window, kAXTitleChangedNotification as CFString, selfPtr)
+        }
+
+        CFRunLoopAddSource(
+            CFRunLoopGetCurrent(),
+            AXObserverGetRunLoopSource(observer),
+            .commonModes
+        )
+    }
+
+    private func handleNotification(element: AXUIElement) {
+        // Re-attach the title-changed notification to the (possibly new)
+        // focused window every time focus moves, since each window is a
+        // distinct AXUIElement.
+        if let observer = axObserver, let appElement = appElement, let window = Self.focusedWindow(of: appElement) {
+            let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+            AXObserverAddNotification(observer, window, kAXTitleChangedNotification as CFString, selfPtr)
+        }
+
+        // Resolve against whichever window actually has the title, then
+        // read AXDocument off that same window for a path (may be nil).
+        let titleWindow: AXUIElement? = Self.title(of: element) != nil ? element : appElement.flatMap(Self.focusedWindow(of:))
+        if let titleWindow = titleWindow, let title = Self.title(of: titleWindow) {
+            let path = FrontmostWatcher.documentPath(of: titleWindow)
+            onTitleChanged?(title, path)
+        }
+    }
+
+    private static func focusedWindow(of appElement: AXUIElement) -> AXUIElement? {
+        var windowRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowRef)
+        guard err == .success, let window = windowRef else { return nil }
+        return (window as! AXUIElement)
+    }
+
+    private static func title(of element: AXUIElement) -> String? {
+        var titleRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleRef)
+        guard err == .success, let title = titleRef as? String, !title.isEmpty else { return nil }
+        return title
+    }
+
+    deinit {
+        if let observer = axObserver {
+            CFRunLoopRemoveSource(
+                CFRunLoopGetCurrent(),
+                AXObserverGetRunLoopSource(observer),
+                .commonModes
+            )
+        }
+    }
+}
+
+// MARK: - Global event tap (keys, clicks, scroll — counts only)
+
+final class EventCounter {
+    // Physical-key virtual keycodes (layout-independent position, not the
+    // character produced) — ANSI-C/X/V, per Carbon's HIToolbox key codes.
+    private static let keycodeC: Int64 = 8
+    private static let keycodeX: Int64 = 7
+    private static let keycodeV: Int64 = 9
+
+    private(set) var keyCount = 0
+    private(set) var clickCount = 0
+    private(set) var scrollCount = 0
+    private(set) var copyCount = 0
+    private(set) var cutCount = 0
+    private(set) var pasteCount = 0
+    private var tap: CFMachPort?
+
+    func start() {
+        let eventMask: CGEventMask =
+            (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.leftMouseDown.rawValue) |
+            (1 << CGEventType.rightMouseDown.rawValue) |
+            (1 << CGEventType.scrollWheel.rawValue)
+
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .listenOnly, // never modify/consume events
+            eventsOfInterest: eventMask,
+            callback: { _, type, event, refcon in
+                guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
+                let counter = Unmanaged<EventCounter>.fromOpaque(refcon).takeUnretainedValue()
+                switch type {
+                case .keyDown:
+                    counter.keyCount += 1
+                    // Cut/copy/paste: Cmd-chord only, keycode only — never
+                    // inspects clipboard content (see DECISIONS.md).
+                    if event.flags.contains(.maskCommand) {
+                        let keycode = event.getIntegerValueField(.keyboardEventKeycode)
+                        switch keycode {
+                        case EventCounter.keycodeC: counter.copyCount += 1
+                        case EventCounter.keycodeX: counter.cutCount += 1
+                        case EventCounter.keycodeV: counter.pasteCount += 1
+                        default: break
+                        }
+                    }
+                case .leftMouseDown, .rightMouseDown: counter.clickCount += 1
+                case .scrollWheel: counter.scrollCount += 1
+                default: break
+                }
+                return Unmanaged.passUnretained(event) // pass through untouched
+            },
+            userInfo: selfPtr
+        ) else {
+            print("[NC capture] FAILED to create event tap — check Input Monitoring permission")
+            return
+        }
+
+        self.tap = tap
+        let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        print("[NC capture] event tap installed")
+    }
+
+    func snapshotAndReset() -> (key: Int, click: Int, scroll: Int, copy: Int, cut: Int, paste: Int) {
+        let snap = (keyCount, clickCount, scrollCount, copyCount, cutCount, pasteCount)
+        keyCount = 0
+        clickCount = 0
+        scrollCount = 0
+        copyCount = 0
+        cutCount = 0
+        pasteCount = 0
+        return snap
+    }
+}
+
+// MARK: - Wiring
+
+_ = checkAccessibilityPermission()
+_ = checkInputMonitoringPermission()
+
+let eventCounter = EventCounter()
+eventCounter.start()
+
+// Print a joined activity snapshot and reset the counters. Shared by the
+// fixed 10s timer and the app-switch flush below, so activity is never
+// silently dropped in the tail of a window that a switch cuts short.
+// suppressIfEmpty skips the print for the switch-triggered flush, which
+// would otherwise add a zero-activity line to every single app switch.
+func flushHeartbeat(appName: String, tag: String = "heartbeat", suppressIfEmpty: Bool = false) {
+    let snap = eventCounter.snapshotAndReset()
+    let isEmpty = snap.key == 0 && snap.click == 0 && snap.scroll == 0 && snap.copy == 0 && snap.cut == 0 && snap.paste == 0
+    guard !(suppressIfEmpty && isEmpty) else { return }
+    print("[NC capture] \(tag) app=\(appName) keys=\(snap.key) clicks=\(snap.click) scroll=\(snap.scroll) copy=\(snap.copy) cut=\(snap.cut) paste=\(snap.paste) ts=\(FrontmostWatcher.nowMs())")
+}
+
+let frontmostWatcher = FrontmostWatcher()
+frontmostWatcher.onBeforeFocusChange = { outgoingAppName in
+    flushHeartbeat(appName: outgoingAppName, tag: "heartbeat (flush)", suppressIfEmpty: true)
+}
+frontmostWatcher.start()
+
+// Every 10s, print a joined snapshot — mirrors FocusStream's heartbeat window.
+Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { _ in
+    let name = NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
+    flushHeartbeat(appName: name)
+}
+
+print("[NC capture] running — Ctrl-C to stop")
+RunLoop.main.run()
