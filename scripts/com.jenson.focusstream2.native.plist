@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.jenson.focusstream2.native</string>
+
+    <!-- Absolute path — launchd does not run through a login shell, so PATH
+         and relative paths don't resolve. install.sh copies the signed
+         binary here and rewrites this file with the real $HOME. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>__HOME__/Library/Application Support/FocusStream2/FocusStream2</string>
+    </array>
+
+    <!-- No LSUIElement key here on purpose: it's an Info.plist/NSApplication
+         key, meaningful only for a real .app bundle that calls
+         NSApplication.shared.run(). This binary is a bare executable
+         (RunLoop.main.run(), no NSApplicationMain) — it was never going to
+         register with the Dock in the first place, so the key would be a
+         silent no-op if added here. Confirm this holds if main.swift ever
+         starts calling NSApplication APIs. -->
+
+    <!-- Restart on crash; launchd handles supervision, no hand-rolled
+         keepalive logic (per CLAUDE.md). Does NOT restart on clean exit
+         (SuccessfulExit defaults to not-relaunch), so a deliberate
+         `launchctl stop`/unload doesn't fight this. -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+        <key>Crashed</key>
+        <true/>
+    </dict>
+
+    <!-- Start at login, not immediately on `load` with RunAtLoad forced —
+         RunAtLoad true also covers "load it right now" for install.sh's
+         immediate-start behavior. -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/FocusStream2/stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/FocusStream2/stderr.log</string>
+</dict>
+</plist>

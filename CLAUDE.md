@@ -80,6 +80,9 @@ start/end, permission state changes) — this is a research tool; the logs
 - Discuss before coding (per global CLAUDE.md) — this applies doubly here
   since the whole point of phasing is to validate before building further.
 - Never `git commit`/`git push` without explicit approval.
+- The purpose of this project is to explore and understand. While we want to
+  by default follow spec.md and decisions.md, we may revisit them. If that
+  happens, it's an important moment to stop, discuss, and redocument.
 - Check the current phase's validation gate in `PHASES.md` honestly before
   starting the next phase's work. A gate that hasn't been checked isn't
   passed.

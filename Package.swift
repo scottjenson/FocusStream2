@@ -7,7 +7,10 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "FocusStream2",
-            path: "Sources/FocusStream2"
+            path: "Sources/FocusStream2",
+            linkerSettings: [
+                .linkedLibrary("sqlite3")
+            ]
         )
     ]
 )

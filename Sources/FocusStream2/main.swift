@@ -8,6 +8,17 @@
 import AppKit
 import ApplicationServices
 
+// Force line-buffering on stdout. Swift's print() block-buffers (~4KB)
+// when stdout isn't a TTY — true for every launchd-redirected LaunchAgent
+// log — so output only appears once the buffer fills or the process exits.
+// Confirmed live (2026-08-10): a running LaunchAgent looked frozen for
+// ~10 minutes because log lines were sitting in an unflushed buffer, not
+// because anything was actually stuck. Since logs are this project's
+// primary debugging surface (per CLAUDE.md) until Phase 3, unbuffered
+// (or at least line-buffered) output matters here more than the usual
+// performance case against it.
+setvbuf(stdout, nil, _IOLBF, 0)
+
 print("[NC capture] Phase 0 spike starting")
 
 // MARK: - Permission checks
@@ -48,13 +59,15 @@ func checkInputMonitoringPermission() -> Bool {
 //      belongs to the Chrome extension, not this layer.
 
 final class FrontmostWatcher {
-    // Bundle IDs where document identity is owned elsewhere (the Chrome
-    // extension) — never AX-title-watch these, even coarsely.
+    // Bundle IDs where document identity AND activity are owned elsewhere
+    // (the Chrome extension) — never AX-title-watch or accrue activity for
+    // these, even coarsely. Chrome only: Safari/Firefox/Edge have no
+    // extension capturing their telemetry, so nothing suppresses for them —
+    // they're treated as ordinary apps, full title-watching and activity
+    // accrual, same as TextEdit (see DECISIONS.md, "Safari/Firefox/Edge are
+    // not suppressed").
     static let browserBundleIds: Set<String> = [
         "com.google.Chrome",
-        "com.apple.Safari",
-        "org.mozilla.firefox",
-        "com.microsoft.edgemac",
     ]
 
     private var workspaceObserver: NSObjectProtocol?
@@ -69,6 +82,15 @@ final class FrontmostWatcher {
     // app-switch").
     var onBeforeFocusChange: ((String) -> Void)?
     private var lastFrontmostName: String?
+
+    // Fires on every app-focus change (after the outgoing flush above) with
+    // the incoming app's identity, so SessionManager can open a new session.
+    var onFocusChanged: ((_ name: String, _ bundleId: String, _ title: String?, _ path: String?) -> Void)?
+
+    // Fires when an in-app document/window changes without the frontmost
+    // app changing (e.g. switching files in TextEdit). Never fires for
+    // browser bundle IDs — see class-level doc comment.
+    var onDocChanged: ((_ title: String, _ path: String?) -> Void)?
 
     func start() {
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -98,6 +120,9 @@ final class FrontmostWatcher {
         let tag = initial ? "app-focus (initial)" : "app-focus"
         print("[NC capture] \(tag) name=\(name) bundleId=\(bundleId) title=\(title) ts=\(Self.nowMs())")
 
+        let initialPath = Self.frontmostWindowDocumentPath(pid: app.processIdentifier)
+        onFocusChanged?(name, bundleId, title == "(no title)" ? nil : title, initialPath)
+
         // Tear down any in-app watcher from the previous frontmost app.
         windowWatcher = nil
         pollTimer?.invalidate()
@@ -118,6 +143,7 @@ final class FrontmostWatcher {
             self.lastPolledTitle = newTitle
             let pathSuffix = path.map { " path=\($0)" } ?? ""
             print("[NC capture] doc-focus name=\(name) bundleId=\(bundleId) title=\(newTitle)\(pathSuffix) ts=\(Self.nowMs())")
+            self.onDocChanged?(newTitle, path)
         }
         watcher.start()
         windowWatcher = watcher
@@ -132,6 +158,7 @@ final class FrontmostWatcher {
             let path = Self.frontmostWindowDocumentPath(pid: pid)
             let pathSuffix = path.map { " path=\($0)" } ?? ""
             print("[NC capture] doc-focus (poll) name=\(name) bundleId=\(bundleId) title=\(current)\(pathSuffix) ts=\(Self.nowMs())")
+            self.onDocChanged?(current, path)
         }
     }
 
@@ -283,6 +310,12 @@ final class EventCounter {
     private(set) var pasteCount = 0
     private var tap: CFMachPort?
 
+    // Epoch ms of the last key/click/scroll seen — the idle-split signal
+    // (SessionManager, Step 3). 0 until the first event arrives; not reset
+    // by snapshotAndReset(), since idle-split cares about wall-clock
+    // silence, not per-heartbeat counts.
+    private(set) var lastInputTimeMs: Int64 = 0
+
     func start() {
         let eventMask: CGEventMask =
             (1 << CGEventType.keyDown.rawValue) |
@@ -318,6 +351,7 @@ final class EventCounter {
                 case .scrollWheel: counter.scrollCount += 1
                 default: break
                 }
+                counter.lastInputTimeMs = FrontmostWatcher.nowMs()
                 return Unmanaged.passUnretained(event) // pass through untouched
             },
             userInfo: selfPtr
@@ -350,31 +384,64 @@ final class EventCounter {
 _ = checkAccessibilityPermission()
 _ = checkInputMonitoringPermission()
 
+let dbPath = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent(".focusstream2")
+    .appendingPathComponent("capture.sqlite3")
+try! FileManager.default.createDirectory(
+    at: dbPath.deletingLastPathComponent(),
+    withIntermediateDirectories: true
+)
+let storage = Storage(path: dbPath.path)
+try! storage.open()
+
 let eventCounter = EventCounter()
 eventCounter.start()
 
-// Print a joined activity snapshot and reset the counters. Shared by the
-// fixed 10s timer and the app-switch flush below, so activity is never
-// silently dropped in the tail of a window that a switch cuts short.
-// suppressIfEmpty skips the print for the switch-triggered flush, which
-// would otherwise add a zero-activity line to every single app switch.
-func flushHeartbeat(appName: String, tag: String = "heartbeat", suppressIfEmpty: Bool = false) {
-    let snap = eventCounter.snapshotAndReset()
-    let isEmpty = snap.key == 0 && snap.click == 0 && snap.scroll == 0 && snap.copy == 0 && snap.cut == 0 && snap.paste == 0
-    guard !(suppressIfEmpty && isEmpty) else { return }
-    print("[NC capture] \(tag) app=\(appName) keys=\(snap.key) clicks=\(snap.click) scroll=\(snap.scroll) copy=\(snap.copy) cut=\(snap.cut) paste=\(snap.paste) ts=\(FrontmostWatcher.nowMs())")
-}
+let sessionManager = SessionManager(storage: storage, eventCounter: eventCounter)
+sessionManager.start()
+
+let lockWatcher = LockWatcher(storage: storage, sessionManager: sessionManager)
+lockWatcher.start()
 
 let frontmostWatcher = FrontmostWatcher()
-frontmostWatcher.onBeforeFocusChange = { outgoingAppName in
-    flushHeartbeat(appName: outgoingAppName, tag: "heartbeat (flush)", suppressIfEmpty: true)
+
+// Flush pending activity into the outgoing session, then close it, right
+// before focus moves — so the tail of the current heartbeat window isn't
+// silently lost to a switch the fixed 10s timer never got a chance to see
+// (see DECISIONS.md, "Heartbeat flush on app-switch").
+frontmostWatcher.onBeforeFocusChange = { _ in
+    sessionManager.closeCurrentSession(reason: .appSwitch, atMs: FrontmostWatcher.nowMs())
 }
+
+frontmostWatcher.onFocusChanged = { name, bundleId, title, path in
+    sessionManager.openSession(
+        appName: name,
+        bundleId: bundleId,
+        windowTitle: title,
+        documentPath: path,
+        atMs: FrontmostWatcher.nowMs()
+    )
+}
+
+frontmostWatcher.onDocChanged = { title, path in
+    sessionManager.handleDocChanged(windowTitle: title, documentPath: path, atMs: FrontmostWatcher.nowMs())
+}
+
 frontmostWatcher.start()
 
-// Every 10s, print a joined snapshot — mirrors FocusStream's heartbeat window.
+// Every 10s, fold activity into whatever session is currently open —
+// mirrors FocusStream's heartbeat window.
 Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { _ in
-    let name = NSWorkspace.shared.frontmostApplication?.localizedName ?? "?"
-    flushHeartbeat(appName: name)
+    sessionManager.accrueHeartbeat(atMs: FrontmostWatcher.nowMs())
+}
+
+// Best-effort flush on normal termination (Ctrl-C). Not a substitute for
+// launchd's KeepAlive/crash-restart (Step 6) — this only covers the clean
+// exit path.
+signal(SIGINT) { _ in
+    sessionManager.shutdown()
+    storage.close()
+    exit(0)
 }
 
 print("[NC capture] running — Ctrl-C to stop")

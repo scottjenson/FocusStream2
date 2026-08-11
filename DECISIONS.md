@@ -186,6 +186,157 @@ switch never got credit for pending counts. Fix: flush (print + reset)
 counters on every app-focus change too, attributed to the outgoing app;
 suppressed when empty so quiet switches don't spam a zero-activity line.
 
+## stdout block-buffering made a healthy LaunchAgent look frozen (Phase 1, 2026-08-10)
+
+First live LaunchAgent install produced ~10 minutes of apparent silence in
+`stdout.log` — no new `app-focus` lines despite real app switches
+happening, with the last line cut off mid-string (`"...reason="` with
+nothing after it). Extensive live debugging (`sample`, `log show`,
+`launchctl print`) showed the process was actually healthy the entire
+time — idle in its run loop, no deadlock, no crash-loop (three different
+PIDs across the session turned out to be our own manual
+uninstall/install cycles, not autonomous restarts).
+
+**Root cause:** Swift's `print()` block-buffers stdout (~4KB) whenever it
+isn't attached to a TTY — true for every `launchd`-redirected LaunchAgent
+log. Output was never lost, just sitting in an unflushed buffer; reading
+the log file mid-buffer produced the misleading "frozen/truncated" symptom.
+Separately and correctly diagnosed in the same session: Input Monitoring
+had never actually been granted (no system prompt ever fired for it,
+unlike Accessibility, which did) — fixed by manually adding the binary via
+System Settings → Privacy & Security → Input Monitoring → "+". That part
+was a real, distinct issue, not a buffering artifact.
+
+**Fix:** `setvbuf(stdout, nil, _IOLBF, 0)` at process start, forcing
+line-buffering regardless of TTY status. Since logs are this project's
+primary debugging surface until Phase 3 gives it a real UI (per
+CLAUDE.md's logging convention), the usual performance case for block
+buffering doesn't apply here — a live-tailable log matters more.
+
+**Also confirmed in the same session:** direct-terminal invocation
+(`.build/release/FocusStream2` run straight from an already-trusted
+Terminal.app/iTerm2) is not a representative test of first-run permission
+behavior — a child process can produce real AX data without ever
+triggering its own visible prompt, riding on the parent terminal's
+existing trust. The LaunchAgent path (`launchd`-started, no trusted
+parent) is the honest test of what a fresh install actually prompts for.
+
+**Open item, not resolved tonight — narrowed but not root-caused:** after
+the buffering fix, `Accessibility trusted: false` / `Input Monitoring
+granted: false` printed at every LaunchAgent startup, `universalAccessAuthWarn`
+(macOS's own re-authorization warning process) fired on every single
+launch, and real window titles never came through (`title=(no title)` on
+genuine app switches) — all of this **despite System Settings showing
+FocusStream2 listed and toggled on in both Accessibility and Input
+Monitoring the entire time.**
+
+Ruled out via a controlled test: unloaded and reloaded the exact same
+already-built binary (no rebuild in between) and got `false`/`false`
+identically both times — so this is **not** about CDHash changing across
+rebuilds (Step 0's identifier-stability fix is confirmed still correctly
+holding the identifier fixed; that was never in question). The System
+Settings toggle state is desynced from actual TCC enforcement for this
+binary specifically, consistently, regardless of rebuild.
+
+**Next step, untried:** reboot (clears TCC daemon state that UI
+toggling/unload-reload cycles don't reach) — planned for the next session.
+If reboot alone doesn't fix it, try removing FocusStream2 from both
+System Settings lists via "−" and letting the next launch generate a
+genuinely fresh entry, rather than trusting a toggle on a possibly-stale
+existing one.
+
+**Standing lesson, applies to all future testing:** a `true` readout from
+`AXIsProcessTrusted()`/`CGPreflightListenEventAccess()` — or a toggle shown
+as "on" in System Settings — is not sufficient evidence real data is
+flowing. Always cross-check against actual output (a real window title on
+a real app switch, a nonzero heartbeat count) before trusting either
+signal alone; tonight showed both can be wrong independently of each
+other.
+
+## Browser-suppression: a capture-time decision, not a later reconciliation (Phase 1, 2026-08-10)
+
+Phase 1 initially considered tagging coarse browser-frontmost sessions
+(e.g. an `is_browser_chrome` column) so Phase 2's bridge could later query
+and reconcile against them. **Rejected**: this treats "no double telemetry"
+as an encoding/query problem to solve after the fact, when it's actually a
+capture problem — the native app should simply never record data destined
+to collide with the extension's, not record it and sort it out later.
+
+The real difficulty: while a browser is frontmost, Phase 1 cannot tell
+*which* of two situations it's in — genuine tab/URL activity (which the
+Chrome extension will independently and precisely capture once Phase 2
+exists) vs. browser chrome itself (new-tab page, settings — which no
+content script ever runs on, so no extension session will ever cover it).
+It only knows "Chrome is frontmost," not which surface has focus. Since
+most Chrome-frontmost time is the former by volume, recording real activity
+counts for either case risks the exact double-count this rule exists to
+prevent, the moment Phase 2 lands.
+
+**Decision:** browser sessions are presence-only. A session still
+opens/closes normally for timeline continuity (app=Chrome, start/end,
+end_reason) — so there's no gap in "what was I doing" — but
+`SessionManager.accrueHeartbeat` never calls `AppSession.accrue()` for a
+known browser bundle ID; it calls a new no-op-activity `touch()` that only
+advances `endTimeMs`. Key/click/scroll/copy/cut/paste stay 0 always for
+these rows. Phase 2's bridge then only ever *adds* web sessions on top —
+there is nothing to subtract, reconcile, or query against, because
+app-side activity for browsers never existed in the first place.
+
+Browser sessions still pass Phase 1's rung-1 admission filter normally
+(duration ≥ 2s admits regardless of the now-permanent zero activity) — a
+real Chrome-frontmost stretch still shows up on the timeline, just without
+activity counts; only sub-2s glances get blip-discarded, same as any app.
+
+## Safari/Firefox/Edge are not suppressed — Chrome only (caught 2026-08-10)
+
+`browserBundleIds` originally listed all four major browsers, and both the
+Phase 0 window-title-watching suppression and today's Phase 1
+activity-accrual suppression applied to the whole set uniformly. This was a
+bug, caught in review before it shipped further: the entire justification
+for suppressing capture on a browser is "the extension covers this more
+precisely" (window/doc-title watching, Phase 0) or "the extension will
+double-count this" (activity accrual, above) — and per this project's own
+existing scope note ("Scope accepted": Safari has no extension, Safari Web
+Extensions are out of scope; "the demo is Chrome + native macOS apps only")
+**no extension exists for Safari, Firefox, or Edge.** Suppressing capture
+for them wasn't deferring to a more precise source — it was just discarding
+real signal (window titles, then activity counts) with nothing anywhere
+making up the gap.
+
+**Fix:** `browserBundleIds` now contains only `com.google.Chrome`. Safari,
+Firefox, and Edge get zero special-casing — full AX window/title watching
+and full key/click/scroll/copy/cut/paste accrual, identical treatment to
+any ordinary native app like TextEdit. If Safari support is ever added on
+the extension side, its bundle ID would need to move into this set at that
+point, not before.
+
+## Stable ad-hoc signing across rebuilds (Phase 0 gate, confirmed 2026-08-10)
+
+Phase 0's validation gate required confirming, not assuming, that permission
+prompts (Accessibility, Input Monitoring) behave predictably across
+rebuilds — a stable code signature was named as the fix but never actually
+verified. Closed out before starting Phase 1:
+
+**Finding:** plain `swift build` leaves the binary ad-hoc signed with an
+identifier SwiftPM derives from the build path
+(`FocusStream2-<hash-of-path>`) — this drifts across checkouts/build dirs,
+which would re-trigger TCC prompts. Explicitly re-signing with a fixed
+`--identifier` (`codesign -s - --identifier com.jenson.focusstream2.native
+--force`) keeps the identifier constant across a full clean rebuild
+(`rm -rf .build && swift build`), confirmed by inspecting `codesign -dvvv`
+before/after. The CDHash (content hash) changes every rebuild as expected —
+that's harmless; TCC keys grants on the identifier + ad-hoc signing form,
+not CDHash equality.
+
+**Not verified:** a live round-trip (grant permission via System Settings,
+rebuild, relaunch, confirm no re-prompt) — deferred as unnecessary given the
+identifier-stability mechanism is what TCC documentedly keys on. Revisit if
+prompts actually resurface during Phase 1 dev.
+
+**Fix landed:** `scripts/build.sh`, wrapping `swift build` + the fixed-identifier
+codesign step in one command, so the dev loop stays one command and the
+identifier lives in one tracked place.
+
 ## Display: browser engine, native shell
 
 "Renders with the browser engine, but that's a separate discussion" was
