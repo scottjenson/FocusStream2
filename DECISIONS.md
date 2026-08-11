@@ -189,69 +189,60 @@ suppressed when empty so quiet switches don't spam a zero-activity line.
 ## stdout block-buffering made a healthy LaunchAgent look frozen (Phase 1, 2026-08-10)
 
 First live LaunchAgent install produced ~10 minutes of apparent silence in
-`stdout.log` — no new `app-focus` lines despite real app switches
-happening, with the last line cut off mid-string (`"...reason="` with
-nothing after it). Extensive live debugging (`sample`, `log show`,
-`launchctl print`) showed the process was actually healthy the entire
-time — idle in its run loop, no deadlock, no crash-loop (three different
-PIDs across the session turned out to be our own manual
-uninstall/install cycles, not autonomous restarts).
-
-**Root cause:** Swift's `print()` block-buffers stdout (~4KB) whenever it
-isn't attached to a TTY — true for every `launchd`-redirected LaunchAgent
-log. Output was never lost, just sitting in an unflushed buffer; reading
-the log file mid-buffer produced the misleading "frozen/truncated" symptom.
-Separately and correctly diagnosed in the same session: Input Monitoring
-had never actually been granted (no system prompt ever fired for it,
-unlike Accessibility, which did) — fixed by manually adding the binary via
-System Settings → Privacy & Security → Input Monitoring → "+". That part
-was a real, distinct issue, not a buffering artifact.
+`stdout.log` despite the process being healthy (idle in its run loop, no
+deadlock/crash-loop) — Swift's `print()` block-buffers stdout (~4KB) when
+not attached to a TTY, true for every `launchd`-redirected log. Output was
+never lost, just sitting unflushed.
 
 **Fix:** `setvbuf(stdout, nil, _IOLBF, 0)` at process start, forcing
-line-buffering regardless of TTY status. Since logs are this project's
-primary debugging surface until Phase 3 gives it a real UI (per
-CLAUDE.md's logging convention), the usual performance case for block
-buffering doesn't apply here — a live-tailable log matters more.
+line-buffering. Logs are this project's primary debugging surface until
+Phase 3 (per CLAUDE.md), so a live-tailable log matters more than the usual
+block-buffering performance case.
 
-**Also confirmed in the same session:** direct-terminal invocation
-(`.build/release/FocusStream2` run straight from an already-trusted
-Terminal.app/iTerm2) is not a representative test of first-run permission
-behavior — a child process can produce real AX data without ever
-triggering its own visible prompt, riding on the parent terminal's
-existing trust. The LaunchAgent path (`launchd`-started, no trusted
-parent) is the honest test of what a fresh install actually prompts for.
+**Also confirmed:** direct-terminal invocation (`.build/release/FocusStream2`
+run from an already-trusted Terminal.app/iTerm2) is not a representative
+test of first-run permission behavior — a child process can ride on the
+parent terminal's existing trust without ever triggering its own prompt.
+The LaunchAgent path (`launchd`-started, no trusted parent) is the honest
+test of what a fresh install actually prompts for.
 
-**Open item, not resolved tonight — narrowed but not root-caused:** after
-the buffering fix, `Accessibility trusted: false` / `Input Monitoring
-granted: false` printed at every LaunchAgent startup, `universalAccessAuthWarn`
-(macOS's own re-authorization warning process) fired on every single
-launch, and real window titles never came through (`title=(no title)` on
-genuine app switches) — all of this **despite System Settings showing
-FocusStream2 listed and toggled on in both Accessibility and Input
-Monitoring the entire time.**
+## TCC grants silently invalidated by ad-hoc signing's cdhash-pinned designated requirement (2026-08-10 → resolved 2026-08-11)
 
-Ruled out via a controlled test: unloaded and reloaded the exact same
-already-built binary (no rebuild in between) and got `false`/`false`
-identically both times — so this is **not** about CDHash changing across
-rebuilds (Step 0's identifier-stability fix is confirmed still correctly
-holding the identifier fixed; that was never in question). The System
-Settings toggle state is desynced from actual TCC enforcement for this
-binary specifically, consistently, regardless of rebuild.
+Across two sessions, `Accessibility trusted: false` / `Input Monitoring
+granted: false` kept recurring at LaunchAgent startup — `universalAccessAuthWarn`
+firing repeatedly, real window titles never arriving (`title=(no title)`) —
+**despite System Settings showing FocusStream2 listed and toggled on** in
+both panes. A reboot (which clears TCC daemon state that UI toggling
+doesn't reach) did not fix it either, ruling out simple daemon-state
+staleness.
 
-**Next step, untried:** reboot (clears TCC daemon state that UI
-toggling/unload-reload cycles don't reach) — planned for the next session.
-If reboot alone doesn't fix it, try removing FocusStream2 from both
-System Settings lists via "−" and letting the next launch generate a
-genuinely fresh entry, rather than trusting a toggle on a possibly-stale
-existing one.
+**Root cause, found via `tccd`'s own logs** (`log show --predicate
+'process == "tccd"'`): `Failed to match existing code requirement for
+subject ... and service kTCCServiceListenEvent`. Plain ad-hoc signing
+(`codesign -s -`) defaults its *designated requirement* to a `cdhash H"..."`
+pin (the content hash) **even when `--identifier` is set** — so TCC's
+grant-matching silently breaks on every rebuild (new bytes → new cdhash),
+independent of the identifier staying fixed. This corrects the earlier
+"Stable ad-hoc signing" finding below, which verified identifier stability
+but never checked what the designated requirement actually pinned to —
+that was the real mechanism, not identifier drift.
 
-**Standing lesson, applies to all future testing:** a `true` readout from
-`AXIsProcessTrusted()`/`CGPreflightListenEventAccess()` — or a toggle shown
-as "on" in System Settings — is not sufficient evidence real data is
-flowing. Always cross-check against actual output (a real window title on
-a real app switch, a nonzero heartbeat count) before trusting either
-signal alone; tonight showed both can be wrong independently of each
-other.
+**Fix:** `scripts/build.sh` now signs with an explicit requirement,
+`designated => identifier "com.jenson.focusstream2.native"`, passed via
+`codesign -r <file>` (note: the literal-text form `-r '=...'` reliably
+fails to parse from the shell here; a temp file works). Confirmed stable
+across two clean rebuilds via `codesign -d -r-`. Changing the requirement
+form once more changes code identity, so permissions needed one more
+manual re-grant (remove-and-re-add in both panes) — expected not to recur
+on future rebuilds.
+
+**Standing lesson:** a `true`/toggled-on readout from
+`AXIsProcessTrusted()`/`CGPreflightListenEventAccess()` or System Settings
+is not sufficient evidence real data is flowing — the UI list can lag
+actual enforcement in both directions (shows on when denied; may not list
+an entry that's actually granted). Always cross-check against `tccd`'s own
+logs and real captured output (a real window title, a nonzero heartbeat
+count) before trusting either signal alone.
 
 ## Browser-suppression: a capture-time decision, not a later reconciliation (Phase 1, 2026-08-10)
 
@@ -310,32 +301,43 @@ any ordinary native app like TextEdit. If Safari support is ever added on
 the extension side, its bundle ID would need to move into this set at that
 point, not before.
 
-## Stable ad-hoc signing across rebuilds (Phase 0 gate, confirmed 2026-08-10)
+## Fixed --identifier across rebuilds (Phase 0 gate, 2026-08-10 — see correction above)
 
-Phase 0's validation gate required confirming, not assuming, that permission
-prompts (Accessibility, Input Monitoring) behave predictably across
-rebuilds — a stable code signature was named as the fix but never actually
-verified. Closed out before starting Phase 1:
+Plain `swift build` leaves the binary ad-hoc signed with an identifier
+SwiftPM derives from the build path (`FocusStream2-<hash-of-path>`) — drifts
+across checkouts/build dirs, which would re-trigger TCC prompts. Fixed via
+`--identifier` in `scripts/build.sh`. **Identifier stability alone turned
+out insufficient** — see "TCC grants silently invalidated by ad-hoc
+signing's cdhash-pinned designated requirement" above for the fuller,
+corrected finding (the designated *requirement form* matters, not just the
+identifier).
 
-**Finding:** plain `swift build` leaves the binary ad-hoc signed with an
-identifier SwiftPM derives from the build path
-(`FocusStream2-<hash-of-path>`) — this drifts across checkouts/build dirs,
-which would re-trigger TCC prompts. Explicitly re-signing with a fixed
-`--identifier` (`codesign -s - --identifier com.jenson.focusstream2.native
---force`) keeps the identifier constant across a full clean rebuild
-(`rm -rf .build && swift build`), confirmed by inspecting `codesign -dvvv`
-before/after. The CDHash (content hash) changes every rebuild as expected —
-that's harmless; TCC keys grants on the identifier + ad-hoc signing form,
-not CDHash equality.
+## No dedicated sleep/wake handling — lock/unlock covers it (2026-08-11)
 
-**Not verified:** a live round-trip (grant permission via System Settings,
-rebuild, relaunch, confirm no re-prompt) — deferred as unnecessary given the
-identifier-stability mechanism is what TCC documentedly keys on. Revisit if
-prompts actually resurface during Phase 1 dev.
+Phase 1's gate asks for survival across "sleep/wake, log-out/log-in,
+crash-restart." Only lock/unlock is implemented (`NSWorkspace` screen
+lock/unlock observation); there are no `NSWorkspace.willSleep`/`.didWake`
+observers. Considered adding them, then didn't:
 
-**Fix landed:** `scripts/build.sh`, wrapping `swift build` + the fixed-identifier
-codesign step in one command, so the dev loop stays one command and the
-identifier lives in one tracked place.
+**Reasoning:** unlike FocusStream's `chrome.idle`-based sleep/wake
+detection (which only splits *its own* web-tab sessions and has no
+visibility into this app's data), this project's gap would be real if it
+existed — a session left open across a sleep would otherwise accrue
+wall-clock duration for a period the machine was frozen. But confirmed
+(2026-08-11: this Mac always locks the screen on sleep) that lock fires as
+a strict superset of sleep here — every sleep is also a lock, so lock/unlock
+already produces the split sleep/wake would add. Verified live: put the
+Mac to sleep ~30s mid-session, woke it — the open Code session closed
+cleanly at the lock boundary (`doc_switch` → `loginwindow` blip →
+`screen locked`), no session spanned the sleep, real activity resumed
+cleanly post-unlock.
+
+**Not a universal guarantee** — if lock-on-sleep is ever disabled (System
+Settings → Lock Screen), this coverage silently disappears. Not fixing
+proactively: consistent with this project's "prove the model first" spirit,
+and cheap to revisit (add the two `NSWorkspace` notifications, mirror the
+existing lock/unlock split) if that setting ever changes or a different
+machine is used.
 
 ## Display: browser engine, native shell
 
