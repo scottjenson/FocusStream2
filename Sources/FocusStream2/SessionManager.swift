@@ -53,19 +53,37 @@ final class SessionManager {
 
     // Closes the current session (if any) with the given reason, persists
     // it if admissible, and clears `current`. Callers open the next session
-    // afterward, if any.
-    func closeCurrentSession(reason: SessionEndReason, atMs: Int64) {
-        guard let session = current else { return }
+    // afterward, if any. Returns the (unstructured) Task doing the actual
+    // insert/discard, so shutdown() can await it before closing storage
+    // out from under a still-pending write — see shutdown() below.
+    @discardableResult
+    func closeCurrentSession(reason: SessionEndReason, atMs: Int64) -> Task<Void, Never>? {
+        guard let session = current else { return nil }
         accrueHeartbeat(atMs: atMs)
         session.finalize(reason: reason, atMs: atMs)
-
-        if session.isAdmissible {
-            storage.insert(session)
-            print("[NC session] close app=\(session.appName) reason=\(reason.rawValue) duration=\(session.endTimeMs - session.startTimeMs)ms heartbeats=\(session.heartbeats)")
-        } else {
-            print("[NC session] discard (blip) app=\(session.appName) duration=\(session.endTimeMs - session.startTimeMs)ms")
-        }
         current = nil
+
+        return Task {
+            // Wait for any in-flight capture before deciding insert vs.
+            // discard — prevents the same race FocusStream's "heartbeat-
+            // path race" fix addressed: an unawaited capture landing
+            // after finalize already judged the session (DECISIONS.md).
+            await session.snapshotTask?.value
+
+            if session.isAdmissible {
+                storage.insert(session)
+                print("[NC session] close app=\(session.appName) reason=\(reason.rawValue) duration=\(session.endTimeMs - session.startTimeMs)ms heartbeats=\(session.heartbeats)")
+            } else {
+                print("[NC session] discard (blip) app=\(session.appName) duration=\(session.endTimeMs - session.startTimeMs)ms")
+                // A blip can still have fired a snapshot (heartbeat and
+                // blip-discard are decided independently), so prune it
+                // here — mirrors FocusStream's finalize-deletes-the-snap-
+                // of-a-rejected-session rule (DECISIONS.md).
+                if session.snapshotTask != nil {
+                    SnapshotCapture.discard(sessionId: session.id)
+                }
+            }
+        }
     }
 
     // Folds the event counter's current snapshot into whatever session is
@@ -91,10 +109,26 @@ final class SessionManager {
             return
         }
         let snap = eventCounter.snapshotAndReset()
-        if FrontmostWatcher.browserBundleIds.contains(session.bundleId) {
+        let isBrowser = FrontmostWatcher.browserBundleIds.contains(session.bundleId)
+        if isBrowser {
             session.touch(nowMs: atMs)
         } else {
             session.accrue(snap, nowMs: atMs)
+        }
+
+        // Screenshot capture (Snapshot.swift / DECISIONS.md, "Per-app
+        // screenshot capture"): fire on the first heartbeat this session
+        // sees, never at open — the window may not be rendered yet at the
+        // open instant (the "wrong content" trap FocusStream's own
+        // snapshot feature hit and fixed the same way: tie capture to
+        // dwell time, not the transition edge). Never fires for browser
+        // sessions — same suppression rule as activity counts: the
+        // extension owns Chrome's screenshot, this layer would only ever
+        // double-capture or capture browser chrome, not tab content.
+        if !isBrowser && session.snapshotTask == nil {
+            let sessionId = session.id
+            let bundleId = session.bundleId
+            session.snapshotTask = Task { await SnapshotCapture.capture(sessionId: sessionId, bundleId: bundleId) }
         }
     }
 
@@ -157,7 +191,14 @@ final class SessionManager {
         openSession(appName: app.name, bundleId: app.bundleId, windowTitle: app.title, documentPath: app.path, atMs: atMs)
     }
 
-    func shutdown() {
-        closeCurrentSession(reason: .shutdown, atMs: FrontmostWatcher.nowMs())
+    // Awaitable so callers (main.swift's SIGINT handler) can be sure the
+    // final session's insert (and any capture it was waiting on) has
+    // actually landed before closing storage — without this, storage.close()
+    // could run while the unstructured Task from closeCurrentSession is
+    // still mid-insert, corrupting the handle out from under it (seen live:
+    // "prepare failed: bad parameter or other API misuse" on shutdown,
+    // 2026-08-12 — this fixed it).
+    func shutdown() async {
+        await closeCurrentSession(reason: .shutdown, atMs: FrontmostWatcher.nowMs())?.value
     }
 }

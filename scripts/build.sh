@@ -17,16 +17,28 @@
 # (and anchored to be self-signed, since this is ad-hoc), not the default
 # cdhash pin. This is what actually keeps TCC grants stable across rebuilds.
 #
-# Usage: scripts/build.sh [debug|release]   (default: debug)
+# Usage: scripts/build.sh [debug|release] [target]   (default: debug FocusStream2)
+#
+# ScreenshotSpike (screenshot-capture spike, see PHASES.md/DECISIONS.md)
+# needs the same stable-identifier signing for its own Screen Recording
+# TCC grant, kept as a distinct identifier since it's a separate binary
+# on purpose (own TCC identity, isolated from the main app's grants):
+#   scripts/build.sh debug ScreenshotSpike
 
 set -e
 
 CONFIG="${1:-debug}"
-IDENTIFIER="com.jenson.focusstream2.native"
+TARGET="${2:-FocusStream2}"
 
-swift build -c "$CONFIG"
+case "$TARGET" in
+  FocusStream2)   IDENTIFIER="com.jenson.focusstream2.native" ;;
+  ScreenshotSpike) IDENTIFIER="com.jenson.focusstream2.shotspike" ;;
+  *) echo "[build.sh] unknown target: $TARGET" >&2; exit 1 ;;
+esac
 
-BIN=".build/$CONFIG/FocusStream2"
+swift build -c "$CONFIG" --product "$TARGET"
+
+BIN=".build/$CONFIG/$TARGET"
 
 # Requirement must be in "designated => ..." form for -r during signing
 # (a bare "identifier ..." expression is valid requirement syntax per

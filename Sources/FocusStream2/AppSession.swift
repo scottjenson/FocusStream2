@@ -41,6 +41,16 @@ final class AppSession {
     private(set) var activity = ActivityTotals()
     private(set) var heartbeats = 0
 
+    // Set to the in-flight capture Task once SnapshotCapture.capture() has
+    // been fired for this session (not necessarily succeeded — capture is
+    // best-effort/soft-fail). Non-nil doubles as "already triggered, don't
+    // re-fire on a later heartbeat." SessionManager.closeCurrentSession
+    // awaits this before inserting/discarding — otherwise a short session
+    // can close (and query snapshotExists) before the async capture has
+    // finished writing its file, the same heartbeat-path race FocusStream
+    // hit and fixed by awaiting (DECISIONS.md). See Snapshot.swift.
+    var snapshotTask: Task<Void, Never>?
+
     init(appName: String, bundleId: String, windowTitle: String?, documentPath: String?, startTimeMs: Int64) {
         self.id = UUID().uuidString
         self.appName = appName

@@ -381,68 +381,104 @@ final class EventCounter {
 
 // MARK: - Wiring
 
-_ = checkAccessibilityPermission()
-_ = checkInputMonitoringPermission()
+// Screenshot capture (Snapshot.swift) needs a live NSApplication/
+// WindowServer connection — SCScreenshotManager.captureImage hard-crashes
+// (CGS_REQUIRE_INIT) under a bare RunLoop.main.run(), confirmed via the
+// ScreenshotSpike prototype (DECISIONS.md, "Per-app screenshot capture").
+// So the whole wiring now runs from an NSApplicationDelegate instead of
+// top-level statements + RunLoop.main.run(). .accessory activation policy
+// is the LSUIElement-equivalent (no Dock icon), so this stays
+// LaunchAgent-compatible exactly as before.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var storage: Storage!
+    var sessionManager: SessionManager!
+    var lockWatcher: LockWatcher!
+    var frontmostWatcher: FrontmostWatcher!
+    var heartbeatTimer: Timer?
 
-let dbPath = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent(".focusstream2")
-    .appendingPathComponent("capture.sqlite3")
-try! FileManager.default.createDirectory(
-    at: dbPath.deletingLastPathComponent(),
-    withIntermediateDirectories: true
-)
-let storage = Storage(path: dbPath.path)
-try! storage.open()
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = checkAccessibilityPermission()
+        _ = checkInputMonitoringPermission()
 
-let eventCounter = EventCounter()
-eventCounter.start()
+        let dbPath = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".focusstream2")
+            .appendingPathComponent("capture.sqlite3")
+        try! FileManager.default.createDirectory(
+            at: dbPath.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        storage = Storage(path: dbPath.path)
+        try! storage.open()
 
-let sessionManager = SessionManager(storage: storage, eventCounter: eventCounter)
-sessionManager.start()
+        let eventCounter = EventCounter()
+        eventCounter.start()
 
-let lockWatcher = LockWatcher(storage: storage, sessionManager: sessionManager)
-lockWatcher.start()
+        sessionManager = SessionManager(storage: storage, eventCounter: eventCounter)
+        sessionManager.start()
 
-let frontmostWatcher = FrontmostWatcher()
+        lockWatcher = LockWatcher(storage: storage, sessionManager: sessionManager)
+        lockWatcher.start()
 
-// Flush pending activity into the outgoing session, then close it, right
-// before focus moves — so the tail of the current heartbeat window isn't
-// silently lost to a switch the fixed 10s timer never got a chance to see
-// (see DECISIONS.md, "Heartbeat flush on app-switch").
-frontmostWatcher.onBeforeFocusChange = { _ in
-    sessionManager.closeCurrentSession(reason: .appSwitch, atMs: FrontmostWatcher.nowMs())
+        frontmostWatcher = FrontmostWatcher()
+
+        // Flush pending activity into the outgoing session, then close it,
+        // right before focus moves — so the tail of the current heartbeat
+        // window isn't silently lost to a switch the fixed 10s timer never
+        // got a chance to see (see DECISIONS.md, "Heartbeat flush on
+        // app-switch").
+        frontmostWatcher.onBeforeFocusChange = { [sessionManager] _ in
+            sessionManager?.closeCurrentSession(reason: .appSwitch, atMs: FrontmostWatcher.nowMs())
+        }
+
+        frontmostWatcher.onFocusChanged = { [sessionManager] name, bundleId, title, path in
+            sessionManager?.openSession(
+                appName: name,
+                bundleId: bundleId,
+                windowTitle: title,
+                documentPath: path,
+                atMs: FrontmostWatcher.nowMs()
+            )
+        }
+
+        frontmostWatcher.onDocChanged = { [sessionManager] title, path in
+            sessionManager?.handleDocChanged(windowTitle: title, documentPath: path, atMs: FrontmostWatcher.nowMs())
+        }
+
+        frontmostWatcher.start()
+
+        // Every 10s, fold activity into whatever session is currently open
+        // — mirrors FocusStream's heartbeat window. Also the trigger point
+        // for screenshot capture (Snapshot.swift): see SessionManager.
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [sessionManager] _ in
+            sessionManager?.accrueHeartbeat(atMs: FrontmostWatcher.nowMs())
+        }
+
+        print("[NC capture] running — Ctrl-C to stop")
+    }
+
+    // Awaits the final session's insert (and any capture it was blocked
+    // on) before closing storage — see SessionManager.shutdown()'s doc
+    // comment for the corruption this fixes.
+    func shutdown() async {
+        await sessionManager?.shutdown()
+        storage?.close()
+    }
 }
 
-frontmostWatcher.onFocusChanged = { name, bundleId, title, path in
-    sessionManager.openSession(
-        appName: name,
-        bundleId: bundleId,
-        windowTitle: title,
-        documentPath: path,
-        atMs: FrontmostWatcher.nowMs()
-    )
-}
-
-frontmostWatcher.onDocChanged = { title, path in
-    sessionManager.handleDocChanged(windowTitle: title, documentPath: path, atMs: FrontmostWatcher.nowMs())
-}
-
-frontmostWatcher.start()
-
-// Every 10s, fold activity into whatever session is currently open —
-// mirrors FocusStream's heartbeat window.
-Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { _ in
-    sessionManager.accrueHeartbeat(atMs: FrontmostWatcher.nowMs())
-}
+let delegate = AppDelegate()
 
 // Best-effort flush on normal termination (Ctrl-C). Not a substitute for
 // launchd's KeepAlive/crash-restart (Step 6) — this only covers the clean
-// exit path.
+// exit path. signal()'s handler can't be `async` itself, so it hands off
+// to a Task and exits from there once shutdown() actually completes.
 signal(SIGINT) { _ in
-    sessionManager.shutdown()
-    storage.close()
-    exit(0)
+    Task {
+        await delegate.shutdown()
+        exit(0)
+    }
 }
 
-print("[NC capture] running — Ctrl-C to stop")
-RunLoop.main.run()
+let app = NSApplication.shared
+app.delegate = delegate
+app.setActivationPolicy(.accessory) // LSUIElement-equivalent: no Dock icon
+app.run()

@@ -87,6 +87,19 @@ writing to its own local SQLite store. No browser involved.
 - Idle/lock detection equivalent to FocusStream's idle-split and lock-interval
   logic (event-tap idle-since is simpler to derive here than Chrome's `idle`
   permission was).
+- **Per-app screenshot capture** (added 2026-08-12, retroactive scope
+  addition — CLAUDE.md's original "window title is the ceiling" line is
+  superseded, see DECISIONS.md). Mirrors FocusStream's own snapshot-preview
+  feature: one screenshot per session, downscaled and stored keyed by
+  session id, never embedded in the session row itself. Mechanism:
+  `ScreenCaptureKit` (`SCScreenshotManager.captureImage`), window-scoped (not
+  full-screen), triggered off the same frontmost-app-change event already
+  driving session open/close. Requires the **Screen Recording** TCC
+  permission — a third grant beyond Accessibility/Input Monitoring — and,
+  confirmed via a standalone spike, a real `NSApplication` run loop
+  (`.accessory` activation policy), not the bare `RunLoop.main.run()` the
+  rest of Phase 1 uses; `SCScreenshotManager` hard-crashes
+  (`CGS_REQUIRE_INIT`) without one.
 
 **Schema must reserve, even if unused until Phase 2:**
 - A `source` discriminator column (`"app"` vs `"web"`).
@@ -98,6 +111,10 @@ writing to its own local SQLite store. No browser involved.
   new-tab page — which FocusStream's own capture spec already treats as a
   gap). Otherwise Phase 2 double-counts every moment Chrome is frontmost:
   once as "app: Chrome" and once as the extension's URL-level session.
+- A screenshot reference keyed by session id (file path or blob — TBD),
+  pruned whenever its session is pruned. Same non-negotiable shape as
+  FocusStream's `snap:<id>` keys: never inline in the row that's read on
+  every query.
 
 **Validation gate — all must hold before Phase 2:**
 - Querying raw SQLite convincingly answers "what have I been doing on my Mac
@@ -110,6 +127,52 @@ writing to its own local SQLite store. No browser involved.
 
 **If this fails:** the capture model itself is wrong — fix before coupling
 anything else to it. Do not proceed to bridging a broken foundation.
+
+**Screenshot sub-gate (added 2026-08-12) — must hold before screenshots are
+trusted as production-quality within Phase 1, separately from the gate
+above, which was already closed (`649c0d0`) before this capability existed:**
+- Standalone spike (`Sources/ScreenshotSpike`) proves the mechanism: captures
+  a real, correctly-rendered, window-scoped JPEG of the frontmost app,
+  ~120ms raw capture / ~375ms total including downscale+encode+write,
+  ~120KB at 1280px-wide/quality-0.6 — same order of magnitude as
+  FocusStream's web-side numbers. **Done, confirmed 2026-08-12.**
+- Screen Recording TCC grant stability across rebuilds, using the same
+  stable-identifier signing fix as the other two permissions. **Done,
+  confirmed 2026-08-12 — corrected same day.** The initial Terminal-run
+  preflight (`CGPreflightScreenCaptureAccess` → `true`) turned out to be
+  the false positive this item worried about: inherited trust from
+  Terminal.app's own grant, not a real grant for the binary. Installed via
+  `scripts/install.sh` as an actual LaunchAgent (no trusted parent
+  process) and got the real answer — `SCShareableContent` threw `-3801
+  "The user declined TCCs for application, window, display capture"`
+  until Screen Recording was explicitly granted via the System
+  Settings pane macOS auto-opened (`Screen & System Audio Recording` —
+  a distinct flow from Accessibility/Input Monitoring's prompt-dialog
+  UX, requires a manual toggle, does not self-resolve). Once granted,
+  captures succeeded cleanly and repeatedly across several real apps
+  (System Settings, Terminal, Code) with zero further prompts —
+  confirming the stable-identifier signing fix covers this third
+  permission too, same as the other two.
+- **Integrated into the live app, not just the spike** (`Snapshot.swift`,
+  `AppSession`/`SessionManager`/`Storage`/`main.swift` all touched).
+  **Done, confirmed 2026-08-12**: a real VS Code→Bionic switch produced a
+  correct 112KB/1200×760 screenshot on the first-heartbeat trigger, keyed
+  by session id in `sessions.snapshot_path`, file on disk under
+  `~/.focusstream2/snapshots/`. Required moving `main.swift` off
+  `RunLoop.main.run()` onto a real `NSApplication` run loop (the spike's
+  `CGS_REQUIRE_INIT` finding applies to the whole app, not just the
+  spike). Also surfaced and fixed a real shutdown race (storage closing
+  while an async insert was still pending) — see DECISIONS.md, "Screenshot
+  capture wired into the live app."
+- **Combined capture-through-shutdown, done, confirmed 2026-08-12:** a
+  single run (TextEdit) captured a screenshot on the heartbeat trigger and
+  survived SIGINT shutdown with `snapshot_path` correctly populated in the
+  row and the file present on disk — no corruption, no race.
+- Still not explored: capture triggered off in-app doc/window switches
+  (not just app-switches), failure modes (DRM'd video, secure fields,
+  minimized windows — FocusStream's soft-fail list is the template),
+  multi-window apps (currently picks largest on-screen window per app —
+  untested whether that's the right heuristic).
 
 ---
 
@@ -130,6 +193,53 @@ Native Messaging, instead of writing `chrome.storage.local`.
   approved there *before* code changes — do not treat this as exempt just
   because the initiating work is happening in this project.
 
+**Screenshot bridging (discussed 2026-08-12, not yet built) — read before
+touching either side's snapshot code:**
+
+Both sides already independently capture one screenshot per session, keyed
+by session id, pruned when the session is (FocusStream's `snap:<id>` in
+`chrome.storage.local`; this project's `Snapshot.swift` writing
+`~/.focusstream2/snapshots/<id>.jpg`, referenced by `sessions.snapshot_path`
+— see DECISIONS.md, "Per-app screenshot capture" and "Screenshot capture
+wired into the live app"). The lifecycle rules already agree; the
+*representation* does not, and reconciling that is real bridge work, not a
+relay no-op:
+
+- **FocusStream's format:** a `data:image/jpeg;base64,...` string — text,
+  ~33% larger than raw bytes, meant to be handed straight to an `<img src>`.
+- **This project's format:** raw JPEG bytes in a file on disk; SQLite holds
+  only the path.
+- **Decided (Scott, 2026-08-12): converge on one shape.** Web-sourced
+  screenshots must land as ordinary files in the same
+  `~/.focusstream2/snapshots/` directory, referenced by `snapshot_path`
+  exactly like app-sourced ones — not a second, source-conditional
+  representation. Rejected alternative: keep `data:` URLs as a text column
+  for web rows only — less bridge-side work, but it would force Phase 3's
+  display code to branch on `source` just to load an image, permanently.
+  `snapshot_path` should mean the same thing for every row, forever.
+
+**What this requires building (not yet done):**
+1. `background.js` relays the session's `data:` URL string alongside its
+   SessionBlock over Native Messaging (one more field on a message the
+   bridge needs to send anyway — not a new mechanism). Subject to
+   FocusStream's own SPEC.md-approval-first rule, same as the rest of this
+   bridge.
+2. The native Native Messaging host decodes the base64 payload and writes
+   it to `~/.focusstream2/snapshots/<session-id>.jpg` — same path
+   convention `Snapshot.swift` already uses for app-sourced captures.
+3. **`Storage.insert` needs a small refactor first.** It currently *derives*
+   `snapshot_path` by checking the filesystem itself
+   (`FileManager.default.fileExists`, see `Storage.swift`) — a pattern
+   written assuming native capture, where by the time `insert` runs the
+   file either already exists or never will. That assumption breaks once a
+   second producer (the bridge) exists: for a web session the file is being
+   *written as part of handling the incoming message*, not pre-existing at
+   some earlier, unrelated point. Fix: change `insert` to take an explicit
+   `snapshotPath: String?` parameter instead of re-deriving it from disk
+   state, so both producers (native heartbeat capture, bridge-decoded web
+   capture) call the same method the same way, honestly, rather than one of
+   them racing a filesystem check the other doesn't need.
+
 **Validation gate — all must hold before Phase 3:**
 - Web and app sessions coexist in one SQLite store without double-counting —
   the Phase 1 browser-suppression rule actually holds under real, observed
@@ -140,6 +250,10 @@ Native Messaging, instead of writing `chrome.storage.local`.
 - FocusStream's existing capture-side behavior (admission filters, idle
   split, lock intervals) is unchanged from the extension's own perspective —
   this phase changes storage routing only, never capture logic.
+- Web-sourced and app-sourced rows both resolve to a real, viewable
+  screenshot file via `snapshot_path`, in the same directory, with no
+  source-conditional logic needed to load one — the "one uniform shape"
+  decision above actually holds under real, observed use.
 
 **If this fails:** isolate the fix to the bridge itself. By this point Phase
 1's capture and the extension's capture are each independently proven, so

@@ -46,6 +46,7 @@ final class Storage {
             bundle_id         TEXT,
             window_title      TEXT,
             document_path     TEXT,
+            snapshot_path     TEXT,
 
             url               TEXT,
             favicon_url       TEXT,
@@ -94,10 +95,10 @@ final class Storage {
     func insert(_ session: AppSession) {
         let sql = """
         INSERT INTO sessions (
-            id, source, app_name, bundle_id, window_title, document_path,
+            id, source, app_name, bundle_id, window_title, document_path, snapshot_path,
             start_time_ms, end_time_ms, end_reason,
             keys, clicks, scroll, copy, cut, paste, heartbeats
-        ) VALUES (?, 'app', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        ) VALUES (?, 'app', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -106,21 +107,30 @@ final class Storage {
         }
         defer { sqlite3_finalize(stmt) }
 
+        // Safe to check the filesystem here: closeCurrentSession awaits
+        // session.snapshotTask before calling insert, so any capture this
+        // session triggered has already succeeded, failed, or been ruled
+        // out — never still in flight (DECISIONS.md, "Per-app screenshot
+        // capture").
+        let snapshotURL = SnapshotCapture.path(for: session.id)
+        let snapshotPath = FileManager.default.fileExists(atPath: snapshotURL.path) ? snapshotURL.path : nil
+
         sqlite3_bind_text(stmt, 1, session.id, -1, SQLITE_TRANSIENT)
         sqlite3_bind_text(stmt, 2, session.appName, -1, SQLITE_TRANSIENT)
         sqlite3_bind_text(stmt, 3, session.bundleId, -1, SQLITE_TRANSIENT)
         bindOptionalText(stmt, 4, session.windowTitle)
         bindOptionalText(stmt, 5, session.documentPath)
-        sqlite3_bind_int64(stmt, 6, session.startTimeMs)
-        sqlite3_bind_int64(stmt, 7, session.endTimeMs)
-        sqlite3_bind_text(stmt, 8, session.endReason.rawValue, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_int64(stmt, 9, Int64(session.activity.keys))
-        sqlite3_bind_int64(stmt, 10, Int64(session.activity.clicks))
-        sqlite3_bind_int64(stmt, 11, Int64(session.activity.scroll))
-        sqlite3_bind_int64(stmt, 12, Int64(session.activity.copy))
-        sqlite3_bind_int64(stmt, 13, Int64(session.activity.cut))
-        sqlite3_bind_int64(stmt, 14, Int64(session.activity.paste))
-        sqlite3_bind_int64(stmt, 15, Int64(session.heartbeats))
+        bindOptionalText(stmt, 6, snapshotPath)
+        sqlite3_bind_int64(stmt, 7, session.startTimeMs)
+        sqlite3_bind_int64(stmt, 8, session.endTimeMs)
+        sqlite3_bind_text(stmt, 9, session.endReason.rawValue, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int64(stmt, 10, Int64(session.activity.keys))
+        sqlite3_bind_int64(stmt, 11, Int64(session.activity.clicks))
+        sqlite3_bind_int64(stmt, 12, Int64(session.activity.scroll))
+        sqlite3_bind_int64(stmt, 13, Int64(session.activity.copy))
+        sqlite3_bind_int64(stmt, 14, Int64(session.activity.cut))
+        sqlite3_bind_int64(stmt, 15, Int64(session.activity.paste))
+        sqlite3_bind_int64(stmt, 16, Int64(session.heartbeats))
 
         if sqlite3_step(stmt) != SQLITE_DONE {
             print("[NC storage] insert failed: \(String(cString: sqlite3_errmsg(db)))")

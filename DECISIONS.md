@@ -40,6 +40,18 @@ title is the accepted ceiling for document identity; per-document editing
 state inside apps like VS Code or Photoshop (e.g. "which tab," "dirty
 buffer") stays out of reach, named as an accepted gap.
 
+**Superseded 2026-08-12 (Scott's call).** FocusStream shipped a new
+screenshot-based display (replacing its colored-block timeline), which
+needs a native per-app screenshot equivalent to work at all. Scott decided
+to add this as a real pivot, not a Tier-3 creep — screenshots are a
+different capability than accessibility-tree walking (no per-app
+special-casing, no brittleness across app updates; it's one uniform OS
+capture call), but they do cross the exact line this section drew ("window
+title is the ceiling"). Treated deliberately: discussed first, this entry
+written, CLAUDE.md's "What NOT to capture" section updated with its own
+superseded-note rather than silently edited. See "Per-app screenshot
+capture" below for the mechanism and spike findings.
+
 ## Why Input Monitoring (CGEventTap) is in scope despite being
    keylogger-adjacent
 
@@ -347,3 +359,162 @@ so FocusStream's existing `dashboard/timeline.js` and scoring logic
 (`window.FS_SCORING`) can survive largely unchanged as the content *inside*
 a native window, rather than needing a UI rewrite. This is why Phase 3 is
 scoped as porting/hosting, not redesigning.
+
+## Per-app screenshot capture (2026-08-12)
+
+FocusStream replaced its colored-block ribbon with a screenshot-based
+display (`decisions/snapshot_implementation.md` there: one screenshot per
+session, captured at transit-qualification, downscaled, stored keyed by
+session id under `snap:<id>`, never inline in the session row, shown as the
+entire card face at the HIGH tier). For that model to extend to native
+apps, this project needs an equivalent capture mechanism. Scott's call:
+treat this as a real, deliberate pivot on the "window title is the
+ceiling" privacy line (see the superseded note above and in CLAUDE.md), not
+a quiet scope-creep — but fold it into Phase 1 retroactively rather than
+inventing a new phase number, since Phase 1 is where the app itself lives
+and the gate gets its own separately-tracked sub-section instead of being
+silently rewritten as if it always covered this (see PHASES.md).
+
+**Prototype-first approach:** built a standalone spike
+(`Sources/ScreenshotSpike`, a second SwiftPM executable target, not folded
+into the main `FocusStream2` binary) before committing to any schema or
+SessionManager integration — deliberately learn the mechanism's real
+constraints first rather than spec blind.
+
+**Mechanism:** `ScreenCaptureKit`'s `SCScreenshotManager.captureImage`,
+targeting a specific window (via `SCShareableContent` filtered by the
+frontmost app's pid — reusing the same `NSWorkspace.frontmostApplication`
+identity Phase 0 already keys off, no new matching scheme). Window-scoped,
+not full-screen — mirrors `captureVisibleTab`'s tab-scoping on the web
+side. Triggered off the same `NSWorkspace.didActivateApplicationNotification`
+event that already drives session open/close.
+
+**Why a separate target, not a flag in the main app:** Screen Recording is
+a third TCC permission class, independent of the already-working
+Accessibility + Input Monitoring grants. An unproven capability that might
+still be rejected shouldn't risk disturbing signing/entitlements on the
+process that's already stable and granted (Phase 1's gate is closed);
+a second binary gets its own TCC identity and is trivial to delete if the
+idea doesn't pan out. Extended `scripts/build.sh` to take a target name and
+sign each with its own identifier (`com.jenson.focusstream2.shotspike` vs
+`.native`), reusing the identifier-based (not cdhash-pinned) designated
+requirement from the earlier TCC-stability fix.
+
+**Real finding, not anticipated going in:** `SCScreenshotManager.captureImage`
+hard-crashes (`Assertion failed: (did_initialize), function
+CGS_REQUIRE_INIT` → SIGABRT) under the bare `RunLoop.main.run()` pattern
+Phase 0's `main.swift` uses successfully for `NSWorkspace`/`AXUIElement`/
+`CGEventTap`. Bisected via isolated repro files (stripped down from the
+full spike to find the exact call that crashed) — confirmed
+`SCShareableContent` enumeration alone is fine; the crash is specifically
+in the capture call. Root cause: ScreenCaptureKit needs a live
+WindowServer connection, which a bare CLI process's run loop never
+establishes; wrapping the same code in a real `NSApplication` run loop
+(`app.setActivationPolicy(.accessory)` — the LSUIElement-equivalent, no
+Dock icon — then `app.run()`, capturing from
+`applicationDidFinishLaunching`) fixed it immediately, no other changes
+needed. This means Phase 1's screenshot capture can't reuse the existing
+`main.swift` run-loop pattern as-is; it needs an `NSApplication`-based
+entry point once wired into the real app (still LaunchAgent-compatible —
+`.accessory` policy is the same "no Dock icon" property `LSUIElement`
+gives a full app bundle).
+
+**Spike results (confirmed 2026-08-12):**
+- Screen Recording preflight (`CGPreflightScreenCaptureAccess`) returned
+  `true` without an explicit prompt from Terminal — flagged at the time as
+  possibly inherited from the invoking terminal's own trust, the same
+  "child rides on parent's grant" pattern seen with Accessibility during
+  Phase 0, and *not yet* the honest LaunchAgent-context test.
+  **Correction, same day, once actually installed via `scripts/install.sh`
+  as a real LaunchAgent:** that suspicion was right — it was a false
+  positive. In a genuine no-trusted-parent context, `SCShareableContent`
+  threw `-3801 "The user declined TCCs for application, window, display
+  capture"` until Screen Recording was explicitly granted through the
+  System Settings pane macOS auto-opened. Unlike Accessibility/Input
+  Monitoring's prompt-dialog flow, Screen Recording's first-run UX is a
+  System Settings deep-link, not a dialog, and it does not self-resolve —
+  a human has to flip the toggle. Once granted, capture succeeded
+  repeatedly across several real apps with zero further prompts, so the
+  existing stable-identifier signing fix (DECISIONS.md, "TCC grants
+  silently invalidated...") does cover this third permission the same as
+  the other two — it just needed a real grant first, which Terminal's
+  inherited trust had been masking.
+- Capture is real and correct: a VS Code window screenshot came back
+  sharp, fully legible text, no black/DRM-style frame, correctly scoped to
+  just that window (not full-screen).
+- Timing: ~120ms for the raw `captureImage` call, ~375ms total including
+  downscale (CoreImage) + JPEG re-encode + disk write.
+- Size: ~120KB per capture at 1280px-wide target width / JPEG quality 0.6 —
+  same knobs FocusStream currently uses for its (larger, HIGH-tier
+  card-sized) web snapshots, same order of magnitude in output size.
+
+**Not yet explored (deferred, tracked in PHASES.md's screenshot sub-gate):**
+capture triggered off in-app document/window switches rather than just
+app-switches; failure modes (DRM'd video, secure text fields, minimized
+windows — FocusStream's web-side soft-fail list is the template to mirror);
+which window to pick for multi-window apps (spike currently just takes
+largest on-screen window per pid, unvalidated as the right heuristic);
+actual storage schema (file path vs. blob, still open per PHASES.md); and
+wiring into the live `SessionManager`/`Storage` — the spike is deliberately
+standalone with zero session-model integration.
+
+## Screenshot capture wired into the live app (2026-08-12)
+
+Once the spike above proved the mechanism, folded it into `FocusStream2`
+itself (`Sources/FocusStream2/Snapshot.swift`) — Scott's call to proceed
+straight to real integration rather than staying spike-only, since Phase 2
+needs both sides capturing comparable data and that requires the real
+`SessionManager`/`Storage` wiring, not a standalone harness.
+
+**Storage:** files on disk (`~/.focusstream2/snapshots/<session-id>.jpg`),
+path in a new nullable `sessions.snapshot_path` column — chosen over a
+BLOB column specifically to keep the never-inline-in-the-row property
+FocusStream's own `snap:<id>` separation has (a full-table read must never
+risk pulling image bytes).
+
+**Trigger:** first heartbeat a session sees (not session-open) — mirrors
+FocusStream's original pre-unification rule ("first heartbeat only, no
+refresh"), not the later multi-arm transit-unification (duration timer +
+signal cues), which is more machinery than this research prototype's
+10s-heartbeat model needs: by heartbeat time the window is both rendered
+and still known-frontmost, which is what the render-readiness problem
+actually required. Suppressed for browser sessions, same rule as activity
+counts (the extension owns Chrome's screenshot).
+
+**Entry-point change forced by the spike's finding:** `main.swift` moved
+from top-level statements + `RunLoop.main.run()` to an
+`NSApplicationDelegate` + `NSApplication.run()` (`.accessory` activation
+policy, so it's still the LSUIElement-equivalent no-Dock-icon shape) —
+required because `SCScreenshotManager` needs the WindowServer connection
+only a real `NSApplication` establishes (see the spike entry above).
+
+**A new race, found live, not anticipated going in:** the first
+integrated test hit `[NC storage] prepare failed: bad parameter or other
+API misuse` on shutdown. Cause: `closeCurrentSession` now dispatches its
+insert/discard inside an unstructured `Task` (needed to await any
+in-flight `snapshotTask` first — the same fix FocusStream's own
+"heartbeat-path race" applied). `SessionManager.shutdown()` used to be
+fully synchronous, so the SIGINT handler could safely call
+`sessionManager.shutdown()` then immediately `storage.close()` — but with
+the insert now async, `storage.close()` ran while that Task was still
+mid-insert, corrupting the handle out from under it.
+
+**Fix:** `closeCurrentSession` returns its `Task<Void, Never>?` (callers
+that don't care — `handleDocChanged`, `checkIdleSplit` — just ignore it);
+`SessionManager.shutdown()` and `AppDelegate.shutdown()` are both now
+`async` and await the full chain (pending capture → insert → only then
+`storage.close()`); the SIGINT handler hands off to a `Task` (`signal()`'s
+handler itself can't be `async`) and calls `exit(0)` only after shutdown
+actually completes. Verified live: a Ctrl-C mid-session no longer throws,
+and the closing session's row lands correctly before the process exits.
+
+**Verified live (2026-08-12):** a real VS Code→Bionic app switch produced
+a correct, viewable 112KB/1200×760 screenshot on the heartbeat trigger, a
+skip-not-crash when the frontmost app moved on before capture could fire
+(the wrong-app guard in `Snapshot.capture` doing its job), and a clean
+SIGINT shutdown with the final session's row intact. A follow-up combined
+run (TextEdit, single process lifetime) captured a screenshot on the
+heartbeat trigger *and* survived SIGINT shutdown in the same run, with
+`snapshot_path` correctly populated and the file present on disk — closes
+the capture-through-shutdown race with an actual combined observation,
+not just the structural argument.

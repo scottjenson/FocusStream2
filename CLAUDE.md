@@ -62,10 +62,22 @@ Mirrors FocusStream's existing privacy posture — carry it over deliberately,
 don't relitigate it per phase:
 - Keystroke/click counts only, never identity (no keylogging of *content*,
   ever — the count is the signal, same as FocusStream's `keyboard: 87`).
-- No screen recording, no per-app content/screenshot scraping (that's the
-  "Tier 3" deep-accessibility-tree approach explicitly ruled out — window
-  title is the ceiling for document identity; see PHASES.md Phase 0).
 - No clipboard *contents* — only whether `NSPasteboard.changeCount` moved.
+
+**Superseded 2026-08-12 (Scott's call, discussed and deliberate — see
+DECISIONS.md):** this section previously also said "no screen recording, no
+per-app content/screenshot scraping... window title is the ceiling for
+document identity." That line is no longer true. FocusStream's own new
+screenshot-based display (replacing its colored-block model) needs a native
+per-app screenshot equivalent to work, so this project now captures one
+screenshot per session — mirroring FocusStream's own snapshot-preview
+feature (one image per session, downscaled, stored keyed by session id,
+never embedded in the session row). This is a real privacy-posture change,
+stated here on purpose rather than silently expanded, the same way
+FocusStream's own snapshot decision doc states its property change out
+loud. Mechanism, TCC permission (Screen Recording), and spike findings are
+in PHASES.md Phase 1 and DECISIONS.md. What still holds: no keystroke/click
+*content*, no clipboard *contents* — those two lines above are unaffected.
 
 ## Logging convention
 
