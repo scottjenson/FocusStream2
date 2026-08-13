@@ -71,7 +71,15 @@ final class SessionManager {
             await session.snapshotTask?.value
 
             if session.isAdmissible {
-                storage.insert(session)
+                // Safe to check the filesystem here: we just awaited
+                // session.snapshotTask above, so any capture this session
+                // triggered has already succeeded, failed, or been ruled
+                // out — never still in flight (DECISIONS.md, "Per-app
+                // screenshot capture"). Storage.insert itself no longer
+                // derives this — see Storage.swift.
+                let snapshotURL = SnapshotCapture.path(for: session.id)
+                let snapshotPath = FileManager.default.fileExists(atPath: snapshotURL.path) ? snapshotURL.path : nil
+                storage.insert(session, snapshotPath: snapshotPath)
                 print("[NC session] close app=\(session.appName) reason=\(reason.rawValue) duration=\(session.endTimeMs - session.startTimeMs)ms heartbeats=\(session.heartbeats)")
             } else {
                 print("[NC session] discard (blip) app=\(session.appName) duration=\(session.endTimeMs - session.startTimeMs)ms")

@@ -20,6 +20,24 @@ let package = Package(
         .executableTarget(
             name: "ScreenshotSpike",
             path: "Sources/ScreenshotSpike"
+        ),
+        // Phase 2 — Native Messaging host. Separate binary deliberately:
+        // Chrome launches native messaging hosts as their own short-lived
+        // process per connection (stdin/stdout protocol), so this can never
+        // be the same executable as the long-running LaunchAgent.
+        // Storage.swift/WebSessionBlock.swift/AppSession.swift are
+        // symlinked into Sources/NativeMessagingHost/ (SwiftPM's `sources:`
+        // can't reach outside a target's own `path` with `../`) rather than
+        // depending on the FocusStream2 target, to avoid pulling in
+        // AppKit/ScreenCaptureKit/CGEventTap machinery this process has no
+        // business touching. Single source of truth via the symlink — edit
+        // the files under Sources/FocusStream2/, not the links.
+        .executableTarget(
+            name: "NativeMessagingHost",
+            path: "Sources/NativeMessagingHost",
+            linkerSettings: [
+                .linkedLibrary("sqlite3")
+            ]
         )
     ]
 )
