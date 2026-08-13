@@ -4,17 +4,21 @@
 // UTF-8 JSON blob prefixed by its length as a 4-byte, native-endian
 // (little-endian on macOS) uint32 — see
 // https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging.
-// Chrome launches one process per connection and pipes exactly that
-// framing; this host is deliberately tested here against a hand-built
-// harness that reproduces the same framing, since background.js doesn't
-// relay real messages yet (PHASES.md Phase 2 — FocusStream's own
-// SPEC.md-approval-first rule blocks that side).
 //
-// One message in, one row out: reads exactly one framed message from
-// stdin, writes it to SQLite (source="web"), and exits — matching Chrome's
-// own per-connection process lifecycle rather than trying to hold a
-// long-running loop open against a channel Chrome itself may close at any
-// point.
+// Chrome launches ONE process per chrome.runtime.connectNative() port and
+// keeps it alive for the life of that connection — background.js opens a
+// fresh port per session relay (see that repo's decisions/capture_design.md)
+// and disconnects once it hears back, not one process per session. So this
+// loops, reading framed messages until stdin closes (Chrome tore down the
+// port — worker suspend/reload/shutdown, or background.js disconnecting
+// after its ack), rather than the one-shot exit an earlier draft used
+// before background.js's actual relay shape was written.
+//
+// Bidirectional: after handling each inbound message, this writes a small
+// framed JSON ack back on stdout ({"ok": true, "id": ...} or {"ok": false,
+// "error": ...}). background.js's postMessage() has no delivery callback
+// of its own — Chrome's API doesn't offer one — so this ack, not a guessed
+// timeout, is what tells background.js it's safe to disconnect.
 
 import Foundation
 
@@ -58,11 +62,17 @@ func readFramedMessage(from handle: FileHandle) throws -> Data {
     return body
 }
 
-func log(_ message: String) {
-    // Native Messaging reserves stdout for framed protocol traffic only —
-    // logging must go to stderr (mirrors PHASES.md's `[NC ...]` prefix
-    // convention, see CLAUDE.md "Logging convention").
-    FileHandle.standardError.write("[NC bridge] \(message)\n".data(using: .utf8)!)
+// Writes one Native Messaging-framed message to stdout — the send-side
+// counterpart to readFramedMessage, used to ack each processed message
+// back to background.js (see main.swift's ack comment, and DECISIONS.md
+// "Native Messaging debug bridge" in the FocusStream repo: postMessage()
+// on the JS side has no delivery callback, so a real ack over this
+// existing channel replaces what would otherwise be a guessed timeout).
+func writeFramedMessage(_ payload: Data, to handle: FileHandle) {
+    var length = UInt32(payload.count)
+    let lengthData = Data(bytes: &length, count: 4)
+    handle.write(lengthData)
+    handle.write(payload)
 }
 
 // Same directory convention as Snapshot.swift's SnapshotCapture.directory —
@@ -75,6 +85,38 @@ func log(_ message: String) {
 // paths, matching the rest of the app's convention (main.swift).
 let focusstreamHome = ProcessInfo.processInfo.environment["NC_HOME_OVERRIDE"].map { URL(fileURLWithPath: $0) }
     ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".focusstream2")
+
+// Chrome launches Native Messaging hosts itself and gives no visibility
+// into their stderr in the normal case (no console, no log viewer) — so
+// stderr alone is nearly useless for debugging a real Chrome-launched
+// run, only for direct-invocation testing (scripts/test_native_messaging_host.py,
+// manual `printf '' | NativeMessagingHost`). A dedicated log file is the
+// only way to see what happened when Chrome is the one starting this
+// process. One file, appended across runs — Chrome starts a fresh process
+// per port, so this gives a real history, not just the last connection.
+let logFileURL = focusstreamHome
+    .appendingPathComponent("logs", isDirectory: true)
+    .appendingPathComponent("nativemessaging.log")
+
+let logFileHandle: FileHandle? = {
+    let dir = logFileURL.deletingLastPathComponent()
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    if !FileManager.default.fileExists(atPath: logFileURL.path) {
+        FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
+    }
+    let handle = try? FileHandle(forWritingTo: logFileURL)
+    handle?.seekToEndOfFile()
+    return handle
+}()
+
+func log(_ message: String) {
+    let timestamp = ISO8601DateFormatter().string(from: Date())
+    let line = "[NC bridge] \(timestamp) \(message)\n"
+    FileHandle.standardError.write(line.data(using: .utf8)!)
+    if let data = line.data(using: .utf8) {
+        logFileHandle?.write(data)
+    }
+}
 
 let snapshotDirectory: URL = {
     let dir = focusstreamHome.appendingPathComponent("snapshots")
@@ -115,15 +157,51 @@ let handle = FileHandle.standardInput
 
 log("host starting, pid=\(ProcessInfo.processInfo.processIdentifier)")
 
+// Opened once and kept for the process lifetime — Chrome may relay many
+// sessions over one connection, and re-opening SQLite per message would be
+// wasted work on what's meant to be a lightweight relay step.
+let storage = Storage(path: dbPath.path)
 do {
-    let body = try readFramedMessage(from: handle)
-    log("received message, \(body.count) bytes")
+    try storage.open()
+} catch {
+    log("fatal: could not open storage: \(error)")
+    exit(1)
+}
+
+var messageCount = 0
+loop: while true {
+    let body: Data
+    do {
+        body = try readFramedMessage(from: handle)
+    } catch HostError.eof {
+        // Not an error — Chrome closed the port (worker suspended/reloaded,
+        // extension disabled, browser quit). Exit clean.
+        log("stdin closed (\(messageCount) message(s) handled this run), exiting")
+        break loop
+    } catch {
+        log("fatal: \(error)")
+        storage.close()
+        exit(1)
+    }
+
+    messageCount += 1
+    log("received message #\(messageCount), \(body.count) bytes")
 
     let session: WebSessionBlock
     do {
         session = try JSONDecoder().decode(WebSessionBlock.self, from: body)
     } catch {
-        throw HostError.decodeFailed("\(error)")
+        // A single malformed message shouldn't kill the whole connection —
+        // log and keep reading, same soft-fail contract as snapshot
+        // decoding below. Still ack (ok:false) so background.js's
+        // onMessage-driven disconnect isn't left waiting on a message that
+        // will never otherwise get a reply.
+        log("skip message #\(messageCount): decode failed: \(error)")
+        let ackPayload: [String: Any] = ["ok": false, "error": "\(error)"]
+        if let ackData = try? JSONSerialization.data(withJSONObject: ackPayload) {
+            writeFramedMessage(ackData, to: FileHandle.standardOutput)
+        }
+        continue loop
     }
     log("decoded session id=\(session.id) url=\(session.url) endReason=\(session.endReason)")
 
@@ -132,14 +210,20 @@ do {
         snapshotPath = decodeAndWriteSnapshot(dataUrl: dataUrl, sessionId: session.id)
     }
 
-    let storage = Storage(path: dbPath.path)
-    try storage.open()
     storage.insertWebSession(session, snapshotPath: snapshotPath)
-    storage.close()
-
     log("inserted session id=\(session.id) snapshot=\(snapshotPath ?? "(none)")")
-    exit(0)
-} catch {
-    log("fatal: \(error)")
-    exit(1)
+
+    // Ack back to background.js over the same stdio channel — the
+    // completion signal that replaces a guessed setTimeout on the JS side.
+    // Real content (id, not just ok:true) so a future ack-mismatch bug is
+    // debuggable rather than a bare boolean.
+    let ackPayload: [String: Any] = ["ok": true, "id": session.id]
+    if let ackData = try? JSONSerialization.data(withJSONObject: ackPayload) {
+        writeFramedMessage(ackData, to: FileHandle.standardOutput)
+    } else {
+        log("warning: failed to encode ack for session \(session.id)")
+    }
 }
+
+storage.close()
+exit(0)

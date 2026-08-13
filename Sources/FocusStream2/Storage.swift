@@ -13,6 +13,20 @@ import SQLite3
 // rather than assuming the pointer outlives the call.
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
+// stderr, never stdout (bug found 2026-08-13): this file is shared via
+// symlink between FocusStream2 (a LaunchAgent, where stdout is a free
+// console) and NativeMessagingHost (where stdout is Chrome's Native
+// Messaging protocol channel — every byte on it must be a length-prefixed
+// frame, nothing else). A stray print() here was landing mid-stream on the
+// host's stdout and corrupting Chrome's framing, silently, since Storage
+// itself has no idea which process it's running in. stderr is safe for
+// both: the LaunchAgent's plist redirects it to its own stderr.log
+// (com.jenson.focusstream2.native.plist), and Chrome ignores a Native
+// Messaging host's stderr entirely.
+private func storageLog(_ message: String) {
+    FileHandle.standardError.write("[NC storage] \(message)\n".data(using: .utf8)!)
+}
+
 final class Storage {
     private var db: OpaquePointer?
     private let path: String
@@ -26,7 +40,7 @@ final class Storage {
             let msg = String(cString: sqlite3_errmsg(db))
             throw StorageError.openFailed(msg)
         }
-        print("[NC storage] opened db at \(path)")
+        storageLog("opened db at \(path)")
         try exec("PRAGMA journal_mode=WAL;")
         try createSchema()
     }
@@ -107,7 +121,7 @@ final class Storage {
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            print("[NC storage] prepare failed: \(String(cString: sqlite3_errmsg(db)))")
+            storageLog("prepare failed: \(String(cString: sqlite3_errmsg(db)))")
             return
         }
         defer { sqlite3_finalize(stmt) }
@@ -130,7 +144,7 @@ final class Storage {
         sqlite3_bind_int64(stmt, 16, Int64(session.heartbeats))
 
         if sqlite3_step(stmt) != SQLITE_DONE {
-            print("[NC storage] insert failed: \(String(cString: sqlite3_errmsg(db)))")
+            storageLog("insert failed: \(String(cString: sqlite3_errmsg(db)))")
         }
     }
 
@@ -152,7 +166,7 @@ final class Storage {
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            print("[NC storage] prepare failed: \(String(cString: sqlite3_errmsg(db)))")
+            storageLog("prepare failed: \(String(cString: sqlite3_errmsg(db)))")
             return
         }
         defer { sqlite3_finalize(stmt) }
@@ -178,7 +192,7 @@ final class Storage {
         sqlite3_bind_int64(stmt, 19, Int64(session.heartbeats))
 
         if sqlite3_step(stmt) != SQLITE_DONE {
-            print("[NC storage] web insert failed: \(String(cString: sqlite3_errmsg(db)))")
+            storageLog("web insert failed: \(String(cString: sqlite3_errmsg(db)))")
         }
     }
 
@@ -186,7 +200,7 @@ final class Storage {
         let sql = "INSERT INTO lock_intervals (id, start_time_ms, end_time_ms) VALUES (?, ?, ?);"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            print("[NC storage] prepare failed: \(String(cString: sqlite3_errmsg(db)))")
+            storageLog("prepare failed: \(String(cString: sqlite3_errmsg(db)))")
             return
         }
         defer { sqlite3_finalize(stmt) }
@@ -196,7 +210,7 @@ final class Storage {
         sqlite3_bind_int64(stmt, 3, endMs)
 
         if sqlite3_step(stmt) != SQLITE_DONE {
-            print("[NC storage] lock interval insert failed: \(String(cString: sqlite3_errmsg(db)))")
+            storageLog("lock interval insert failed: \(String(cString: sqlite3_errmsg(db)))")
         }
     }
 

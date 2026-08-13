@@ -1,0 +1,9 @@
+{
+  "name": "com.jenson.focusstream2.nativemessaging",
+  "description": "FocusStream2 Native Messaging host — Phase 2 debug bridge (PHASES.md). Receives finalized SessionBlocks from FocusStream's background.js and writes them into the native app's SQLite store as source=\"web\" rows.",
+  "path": "__INSTALL_DIR__/NativeMessagingHost",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://hggaojjflbdigpmnpnjcojhccehnmjga/"
+  ]
+}

@@ -255,6 +255,57 @@ relay no-op:
   source-conditional logic needed to load one — the "one uniform shape"
   decision above actually holds under real, observed use.
 
+**Status (2026-08-13): bare plumbing built and confirmed live, gate NOT
+yet closed.** Scott approved relaxing FocusStream's own "spec-first" rule
+for this one change, given both projects are still probing whether the
+whole approach holds up — see that repo's `decisions/capture_design.md`,
+"Native Messaging debug bridge" for the full story and the explicit note
+that SPEC.md itself was deliberately NOT updated. Read that entry before
+touching either side's bridge code again.
+
+What exists now: `NativeMessagingHost` target (reads/writes Native
+Messaging framing, loops for the connection's lifetime, acks each message),
+`Storage.insertWebSession`, the Chrome host manifest + install.sh/
+uninstall.sh wiring, `background.js` dual-writing (chrome.storage.local
+unchanged + best-effort relay), all four of screenshot bridging's build
+steps above done exactly as specced (including the `Storage.insert`
+refactor, already merged separately — see git history). Confirmed against
+real Chrome + real native app, not just the test harness: `source='web'`
+rows landing in the real SQLite store with correct URLs/titles/activity
+counts and real, viewable snapshot files via `snapshot_path`.
+
+Two real bugs found and fixed getting there, both instructive for whatever
+breaks next — full detail in FocusStream's `decisions/capture_design.md`:
+1. `port.postMessage()` has no delivery callback; an immediate
+   `port.disconnect()` right after it was tearing the port down before
+   Chrome had launched the host and flushed the message — silent 100%
+   failure, no thrown error, no `chrome.runtime.lastError` (self-initiated
+   disconnects don't set it). Fixed properly with a real ack: the host
+   writes a small framed JSON reply after handling each message;
+   `background.js` waits for `port.onMessage` before disconnecting, with a
+   5s timeout only as a dead-host safety net, never the expected path. (A
+   first-pass fix used a flat `setTimeout(500)` instead — worked, but
+   Scott correctly called it out as a latent flake; don't reintroduce that
+   pattern.)
+2. `Storage.swift` is shared via symlink between the always-running
+   LaunchAgent (stdout is a free console) and the Native Messaging host
+   (stdout is Chrome's strict protocol channel — nothing but frames may
+   ever land there). A plain `print(...)` in `Storage.open()` was
+   corrupting every ack after it. Fixed: all of `Storage.swift`'s logging
+   goes through a `storageLog` helper that writes to stderr, never stdout.
+   Any future file shared between these two targets needs the same
+   discipline — stdout is not a safe default for anything reachable from
+   `NativeMessagingHost`.
+
+What's NOT yet validated (the gate items above are aspirational, not
+closed): no real concurrent web+app double-counting check, no
+native-app-down resilience check, and — per Scott's framing at the top of
+this status note — the deeper bugs are expected to surface once the
+ribbon/timeline display (Phase 3) is actually rendering this data, not
+from plumbing-level testing alone. Don't treat this status block as
+"Phase 2 done, move to Phase 3" — it's "the wiring works, the real
+stress-test hasn't happened yet."
+
 **If this fails:** isolate the fix to the bridge itself. By this point Phase
 1's capture and the extension's capture are each independently proven, so
 bugs here are integration bugs, not model bugs — don't go back and re-relitigate

@@ -13,9 +13,9 @@ https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging
 
 Usage:
     swift build
-    python3 scripts/test_native_messaging_host.py [--malformed] [--no-snapshot]
+    python3 scripts/test_native_messaging_host.py [--malformed] [--no-snapshot] [--multi N]
 
-Exits non-zero if the host doesn't accept the message.
+Exits non-zero if the host doesn't accept the message(s).
 """
 
 import argparse
@@ -79,7 +79,26 @@ def frame(payload: bytes) -> bytes:
     return struct.pack("<I", len(payload)) + payload
 
 
-def run(argv_message: bytes, *, label: str) -> int:
+def unframe_all(data: bytes) -> list:
+    """Decodes zero or more Native Messaging-framed JSON messages back to
+    back, as the host writes acks to stdout — the send-side counterpart of
+    the host's own readFramedMessage. Used to check the ack contract
+    (see NativeMessagingHost/main.swift), not just exit code + SQLite."""
+    messages = []
+    offset = 0
+    while offset + 4 <= len(data):
+        (length,) = struct.unpack_from("<I", data, offset)
+        offset += 4
+        chunk = data[offset:offset + length]
+        offset += length
+        try:
+            messages.append(json.loads(chunk))
+        except json.JSONDecodeError:
+            messages.append({"_undecodable_raw": chunk.decode(errors="replace")})
+    return messages
+
+
+def run(argv_message: bytes, *, label: str, expected_acks: int = None) -> int:
     if not HOST_BINARY.exists():
         print(f"error: {HOST_BINARY} not found — run `swift build` first", file=sys.stderr)
         return 1
@@ -89,6 +108,14 @@ def run(argv_message: bytes, *, label: str) -> int:
     proc = subprocess.run([str(HOST_BINARY)], input=argv_message, capture_output=True, env=env)
     print(proc.stderr.decode(errors="replace"))
     print(f"exit code: {proc.returncode}")
+
+    acks = unframe_all(proc.stdout)
+    print(f"acks received: {acks}")
+    if expected_acks is not None:
+        assert len(acks) == expected_acks, f"expected {expected_acks} ack(s), got {len(acks)}"
+        for ack in acks:
+            assert "ok" in ack, f"ack missing 'ok' field: {ack}"
+        print(f"PASS: got exactly {expected_acks} well-formed ack(s)")
     return proc.returncode
 
 
@@ -129,16 +156,35 @@ def main() -> None:
                          help="send a truncated frame instead of a valid message")
     parser.add_argument("--no-snapshot", action="store_true",
                          help="omit the screenshot data: URL from the message")
+    parser.add_argument("--multi", type=int, default=None, metavar="N",
+                         help="send N messages over one connection (exercises the read loop, "
+                              "not just single-message-then-EOF)")
     args = parser.parse_args()
+
+    if args.multi:
+        ids = [str(uuid.uuid4()) for _ in range(args.multi)]
+        message = b"".join(
+            frame(json.dumps(make_session_block(with_snapshot=(i % 2 == 0), session_id=sid)).encode("utf-8"))
+            for i, sid in enumerate(ids)
+        )
+        code = run(message, label=f"{args.multi} messages over one connection", expected_acks=args.multi)
+        if code != 0:
+            print("FAIL: host exited non-zero on well-formed multi-message input")
+            sys.exit(1)
+        for sid in ids:
+            check_sqlite_row(sid)
+        print(f"PASS: all {args.multi} messages landed as separate rows over one connection")
+        return
 
     if args.malformed:
         # A length prefix promising more bytes than we actually send —
         # exercises the host's truncatedBody path without a real dropped
-        # connection.
+        # connection. No ack expected: the frame itself never completes,
+        # so the host never gets far enough to send one.
         payload = json.dumps(make_session_block(with_snapshot=False, session_id=str(uuid.uuid4()))).encode()
         bogus_length = struct.pack("<I", len(payload) + 500)
         message = bogus_length + payload
-        code = run(message, label="malformed message (truncated body)")
+        code = run(message, label="malformed message (truncated body)", expected_acks=0)
         if code == 0:
             print("FAIL: host exited 0 on a truncated message — expected non-zero")
             sys.exit(1)
@@ -149,7 +195,7 @@ def main() -> None:
     block = make_session_block(with_snapshot=not args.no_snapshot, session_id=session_id)
     message = frame(json.dumps(block).encode("utf-8"))
 
-    code = run(message, label=f"well-formed message (snapshot={not args.no_snapshot})")
+    code = run(message, label=f"well-formed message (snapshot={not args.no_snapshot})", expected_acks=1)
     if code != 0:
         print("FAIL: host exited non-zero on a well-formed message")
         sys.exit(1)

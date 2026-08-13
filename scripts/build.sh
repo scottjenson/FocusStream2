@@ -24,6 +24,12 @@
 # TCC grant, kept as a distinct identifier since it's a separate binary
 # on purpose (own TCC identity, isolated from the main app's grants):
 #   scripts/build.sh debug ScreenshotSpike
+#
+# NativeMessagingHost (Phase 2 bridge, PHASES.md) touches no TCC-gated API
+# at all (stdin/stdout + SQLite only) — signed here anyway just for a
+# consistent identifier across targets, not because a TCC grant depends on
+# it the way the other two do:
+#   scripts/build.sh debug NativeMessagingHost
 
 set -e
 
@@ -33,6 +39,7 @@ TARGET="${2:-FocusStream2}"
 case "$TARGET" in
   FocusStream2)   IDENTIFIER="com.jenson.focusstream2.native" ;;
   ScreenshotSpike) IDENTIFIER="com.jenson.focusstream2.shotspike" ;;
+  NativeMessagingHost) IDENTIFIER="com.jenson.focusstream2.nativemessaging" ;;
   *) echo "[build.sh] unknown target: $TARGET" >&2; exit 1 ;;
 esac
 
