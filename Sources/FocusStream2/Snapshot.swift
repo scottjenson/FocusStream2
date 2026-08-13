@@ -80,9 +80,32 @@ enum SnapshotCapture {
         // Largest on-screen window for the pid — same heuristic as the
         // spike; unvalidated against real multi-window apps, tracked as
         // an open item in PHASES.md's screenshot sub-gate.
-        guard let window = content.windows
-            .filter({ $0.owningApplication?.processID == pid })
-            .max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height })
+        //
+        // Finder carve-out: Finder always owns a full-screen "desktop"
+        // window (the icons layer) in addition to any Finder browser
+        // windows the user actually opened. That desktop window sits at
+        // kCGDesktopWindowLevel (well below normal windowLayer 0), has no
+        // title, and is usually the largest window by area — so the raw
+        // "largest window" heuristic picked it for every Finder session,
+        // producing a blank/white screenshot every time. Restrict to
+        // normal-layer, titled windows so a real Finder browser window
+        // wins when one exists, and skip capture entirely (rather than
+        // save a blank desktop shot) when it doesn't — e.g. Finder
+        // frontmost with no browser window open.
+        // Quick Look carve-out: Finder's Quick Look preview is itself a
+        // normal-layer, titled window ("Quick Look"), so it passes the
+        // filter above. Its title also flip-flops with the underlying
+        // folder title as the user arrows through files (seen live,
+        // 2026-08-12: 28 flips in one session), which — combined with the
+        // capture-on-first-heartbeat timing below — was minting a burst of
+        // near-duplicate screenshots per flicker. It's a transient overlay,
+        // not the document/folder the user is looking at, so treat it like
+        // the desktop window: never a valid capture target.
+        let candidates = content.windows.filter {
+            $0.owningApplication?.processID == pid && $0.windowLayer == 0
+                && !($0.title ?? "").isEmpty && $0.title != "Quick Look"
+        }
+        guard let window = candidates.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height })
         else {
             print("[NC snapshot] skip \(sessionId): no capturable window for pid=\(pid)")
             return

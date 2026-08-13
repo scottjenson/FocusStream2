@@ -140,6 +140,18 @@ final class FrontmostWatcher {
         let watcher = WindowTitleWatcher(pid: app.processIdentifier)
         watcher.onTitleChanged = { [weak self] newTitle, path in
             guard let self = self, newTitle != self.lastPolledTitle else { return }
+            guard !Self.isQuickLookTitle(newTitle) else {
+                // Deliberately do NOT update lastPolledTitle here — Quick
+                // Look closing reverts the real title to whatever it was
+                // before Quick Look opened, and that revert must compare
+                // as "unchanged" against the pre-Quick-Look title, not
+                // against "Quick Look" itself. Confirmed live 2026-08-12:
+                // updating lastPolledTitle to "Quick Look" made the revert
+                // read as a fresh doc-switch every time, reintroducing the
+                // same capture flood one step removed.
+                print("[NC capture] doc-focus (suppressed, Quick Look) name=\(name) bundleId=\(bundleId) ts=\(Self.nowMs())")
+                return
+            }
             self.lastPolledTitle = newTitle
             let pathSuffix = path.map { " path=\($0)" } ?? ""
             print("[NC capture] doc-focus name=\(name) bundleId=\(bundleId) title=\(newTitle)\(pathSuffix) ts=\(Self.nowMs())")
@@ -154,12 +166,37 @@ final class FrontmostWatcher {
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             guard let current = Self.frontmostWindowTitle(pid: pid), current != self.lastPolledTitle else { return }
+            guard !Self.isQuickLookTitle(current) else {
+                // Same reasoning as the AX-notification path above: leave
+                // lastPolledTitle untouched so Quick Look closing reverts
+                // cleanly to "unchanged" instead of registering as new.
+                print("[NC capture] doc-focus (poll, suppressed, Quick Look) name=\(name) bundleId=\(bundleId) ts=\(Self.nowMs())")
+                return
+            }
             self.lastPolledTitle = current
             let path = Self.frontmostWindowDocumentPath(pid: pid)
             let pathSuffix = path.map { " path=\($0)" } ?? ""
             print("[NC capture] doc-focus (poll) name=\(name) bundleId=\(bundleId) title=\(current)\(pathSuffix) ts=\(Self.nowMs())")
             self.onDocChanged?(current, path)
         }
+    }
+
+    // Quick Look's preview window reports its own window title as "Quick
+    // Look" — the same string, no per-file distinction — regardless of
+    // which app hosts it (Finder, Mail attachments, etc). It's a transient
+    // overlay on top of whatever's already selected, not a new document, so
+    // toggling it must not read as a doc-switch: not scoped to Finder,
+    // since the same overlay-not-a-document reasoning holds everywhere it
+    // appears. Checked at the source of doc-switch detection (both AX
+    // notification and poll-fallback paths above) so no phantom session
+    // ever opens for it in the first place — see the capture-flooding
+    // writeup, 2026-08-12, for why suppressing the resulting screenshot
+    // downstream instead (Snapshot.swift's window-candidate filter, plus a
+    // since-reverted capture cooldown in SessionManager) was solving the
+    // symptom rather than the cause: the session churn itself (open/close/
+    // heartbeat/DB row) was still happening on every flip, just quietly.
+    private static func isQuickLookTitle(_ title: String) -> Bool {
+        title == "Quick Look"
     }
 
     static func frontmostWindowTitle(pid: pid_t) -> String? {
