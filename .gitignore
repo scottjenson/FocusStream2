@@ -17,3 +17,7 @@ Package.resolved
 
 # Logs
 *.log
+
+# Spike-generated data (real captured screenshots/session data, not source)
+spike/dashboard/sessions.json
+spike/dashboard/snapshots/

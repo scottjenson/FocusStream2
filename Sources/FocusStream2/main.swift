@@ -87,10 +87,18 @@ final class FrontmostWatcher {
     // the incoming app's identity, so SessionManager can open a new session.
     var onFocusChanged: ((_ name: String, _ bundleId: String, _ title: String?, _ path: String?) -> Void)?
 
-    // Fires when an in-app document/window changes without the frontmost
-    // app changing (e.g. switching files in TextEdit). Never fires for
-    // browser bundle IDs — see class-level doc comment.
+    // Fires when the FOCUSED WINDOW itself changes within the same app
+    // (e.g. switching from january.txt to february.txt in TextEdit) — a
+    // real doc/window switch, confirmed via AXUIElement identity (see
+    // WindowTitleWatcher). Never fires for browser bundle IDs — see
+    // class-level doc comment.
     var onDocChanged: ((_ title: String, _ path: String?) -> Void)?
+
+    // Fires when the current window's title TEXT changes without the
+    // window itself changing (e.g. an untitled document being named) —
+    // cosmetic, never a session boundary. Added 2026-08-13 alongside the
+    // doc-switch false-positive fix (see WindowTitleWatcher's doc comment).
+    var onTitleTextChanged: ((_ title: String, _ path: String?) -> Void)?
 
     func start() {
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -108,12 +116,36 @@ final class FrontmostWatcher {
         }
     }
 
+    // NSRunningApplication.localizedName reads the app's self-declared
+    // CFBundleName, which can diverge from what Cmd+Tab/Dock/Finder actually
+    // show (VS Code declares "Code" there, not "Visual Studio Code") —
+    // found 2026-08-13 via the Phase 3 spike, where "Code" as a ribbon label
+    // read as meaningless to the user. The name Cmd+Tab renders comes from
+    // Finder/LaunchServices' display name instead, reachable via
+    // FileManager.displayName(atPath:) on the app's bundle URL (confirmed
+    // against real running apps: fixes Code -> Visual Studio Code, and
+    // incidentally drops a stray leading invisible character
+    // localizedName was returning for WhatsApp). Falls back to
+    // localizedName when bundleURL is nil (background/system processes
+    // that never appear in Cmd+Tab anyway, so the fallback's accuracy
+    // doesn't matter as much there).
+    private static func displayName(for app: NSRunningApplication) -> String {
+        if let url = app.bundleURL {
+            var name = FileManager.default.displayName(atPath: url.path)
+            if name.hasSuffix(".app") {
+                name.removeLast(4)
+            }
+            return name
+        }
+        return app.localizedName ?? "?"
+    }
+
     private func handleFrontmostChanged(app: NSRunningApplication, initial: Bool) {
         if !initial, let outgoingName = lastFrontmostName {
             onBeforeFocusChange?(outgoingName)
         }
 
-        let name = app.localizedName ?? "?"
+        let name = Self.displayName(for: app)
         lastFrontmostName = name
         let bundleId = app.bundleIdentifier ?? "?"
         let title = Self.frontmostWindowTitle(pid: app.processIdentifier) ?? "(no title)"
@@ -138,17 +170,14 @@ final class FrontmostWatcher {
 
         lastPolledTitle = title
         let watcher = WindowTitleWatcher(pid: app.processIdentifier)
-        watcher.onTitleChanged = { [weak self] newTitle, path in
-            guard let self = self, newTitle != self.lastPolledTitle else { return }
+        // Real doc/window switch — window identity changed (see
+        // WindowTitleWatcher). Quick Look suppression still applies: its
+        // preview window reports the same generic title regardless of
+        // file, so treat it as noise, not a new document — see
+        // isQuickLookTitle's doc comment.
+        watcher.onWindowChanged = { [weak self] newTitle, path in
+            guard let self = self else { return }
             guard !Self.isQuickLookTitle(newTitle) else {
-                // Deliberately do NOT update lastPolledTitle here — Quick
-                // Look closing reverts the real title to whatever it was
-                // before Quick Look opened, and that revert must compare
-                // as "unchanged" against the pre-Quick-Look title, not
-                // against "Quick Look" itself. Confirmed live 2026-08-12:
-                // updating lastPolledTitle to "Quick Look" made the revert
-                // read as a fresh doc-switch every time, reintroducing the
-                // same capture flood one step removed.
                 print("[NC capture] doc-focus (suppressed, Quick Look) name=\(name) bundleId=\(bundleId) ts=\(Self.nowMs())")
                 return
             }
@@ -157,11 +186,31 @@ final class FrontmostWatcher {
             print("[NC capture] doc-focus name=\(name) bundleId=\(bundleId) title=\(newTitle)\(pathSuffix) ts=\(Self.nowMs())")
             self.onDocChanged?(newTitle, path)
         }
+        // Cosmetic title-text change on the SAME window (e.g. untitled doc
+        // being named) — never a doc-switch, see WindowTitleWatcher's doc
+        // comment and DECISIONS.md "doc-switch false positive on title
+        // text." Corrects the current session's stored title in place.
+        watcher.onTitleTextChanged = { [weak self] newTitle, path in
+            guard let self = self else { return }
+            self.lastPolledTitle = newTitle
+            let pathSuffix = path.map { " path=\($0)" } ?? ""
+            print("[NC capture] title-text-changed (same doc) name=\(name) bundleId=\(bundleId) title=\(newTitle)\(pathSuffix) ts=\(Self.nowMs())")
+            self.onTitleTextChanged?(newTitle, path)
+        }
         watcher.start()
         windowWatcher = watcher
 
         // Poll fallback — catches apps that don't emit AX notifications
-        // reliably (title-only changes, some Electron apps, etc).
+        // reliably (title-only changes, some Electron apps, etc). Unlike
+        // the AX-notification path above, this has no independent window-
+        // identity signal available (polling only ever reads title text) —
+        // it's structurally stuck comparing title strings, so it keeps the
+        // same false-positive exposure the AX path just fixed (an untitled
+        // doc being named will still read as a doc-switch for apps that
+        // land here). Accepted as a known, narrower limitation of the
+        // fallback path rather than silently carrying the bug forward
+        // unexamined — most apps use real AX notifications and take the
+        // fixed path above; this only matters for the apps that don't.
         let pid = app.processIdentifier
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             guard let self = self else { return }
@@ -242,12 +291,32 @@ final class FrontmostWatcher {
 // title changing (e.g. an untitled document being saved with a name).
 // Scoped to one app at a time; FrontmostWatcher tears this down and
 // recreates it whenever the frontmost app changes.
-
+//
+// Two distinct notifications, two distinct meanings — found 2026-08-13
+// (Phase 3 spike) after a real capture bug: a single undifferentiated
+// handler was firing a doc-switch on ANY title text change, including a
+// brand-new untitled document simply being named/saved ("Untitled" ->
+// "notes.rtf" is the SAME document, not a switch — see DECISIONS.md,
+// "doc-switch false positive on title text"). The fix isn't a new
+// signal — kAXFocusedWindowChangedNotification was already being
+// listened for — it's that the callback discarded WHICH notification
+// fired and treated both identically. Now:
+//   - kAXFocusedWindowChangedNotification: a genuinely different
+//     AXUIElement became focused (confirmed via CFEqual identity, not
+//     title text) — a real doc/window switch (january.txt -> february.txt).
+//   - kAXTitleChangedNotification: the CURRENT window's title text
+//     mutated — cosmetic (autosave markers, untitled-doc naming), never a
+//     switch on its own; only corrects the stored title in place.
 final class WindowTitleWatcher {
     private let pid: pid_t
     private var axObserver: AXObserver?
     private var appElement: AXUIElement?
-    var onTitleChanged: ((String, String?) -> Void)?
+    private var currentWindow: AXUIElement?
+
+    // Real doc/window switch — the focused AXUIElement changed identity.
+    var onWindowChanged: ((String, String?) -> Void)?
+    // Cosmetic — same window, title text mutated. Never a session boundary.
+    var onTitleTextChanged: ((String, String?) -> Void)?
 
     init(pid: pid_t) {
         self.pid = pid
@@ -263,7 +332,7 @@ final class WindowTitleWatcher {
         let callback: AXObserverCallback = { _, element, notification, refcon in
             guard let refcon = refcon else { return }
             let watcher = Unmanaged<WindowTitleWatcher>.fromOpaque(refcon).takeUnretainedValue()
-            watcher.handleNotification(element: element)
+            watcher.handleNotification(element: element, notification: notification as String)
         }
 
         let err = AXObserverCreate(pid, callback, &observer)
@@ -277,6 +346,7 @@ final class WindowTitleWatcher {
         // for title changes on whatever window is focused right now.
         AXObserverAddNotification(observer, appElement, kAXFocusedWindowChangedNotification as CFString, selfPtr)
         if let window = Self.focusedWindow(of: appElement) {
+            currentWindow = window
             AXObserverAddNotification(observer, window, kAXTitleChangedNotification as CFString, selfPtr)
         }
 
@@ -287,22 +357,44 @@ final class WindowTitleWatcher {
         )
     }
 
-    private func handleNotification(element: AXUIElement) {
-        // Re-attach the title-changed notification to the (possibly new)
-        // focused window every time focus moves, since each window is a
-        // distinct AXUIElement.
-        if let observer = axObserver, let appElement = appElement, let window = Self.focusedWindow(of: appElement) {
-            let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-            AXObserverAddNotification(observer, window, kAXTitleChangedNotification as CFString, selfPtr)
+    private func handleNotification(element: AXUIElement, notification: String) {
+        if notification == kAXFocusedWindowChangedNotification as String {
+            handleFocusedWindowChanged()
+        } else if notification == kAXTitleChangedNotification as String {
+            handleTitleTextChanged(element: element)
         }
+    }
 
-        // Resolve against whichever window actually has the title, then
-        // read AXDocument off that same window for a path (may be nil).
-        let titleWindow: AXUIElement? = Self.title(of: element) != nil ? element : appElement.flatMap(Self.focusedWindow(of:))
-        if let titleWindow = titleWindow, let title = Self.title(of: titleWindow) {
-            let path = FrontmostWatcher.documentPath(of: titleWindow)
-            onTitleChanged?(title, path)
-        }
+    // A different window came forward. Re-attach the title-changed
+    // notification to it (each window is a distinct AXUIElement, so the
+    // old registration doesn't carry over), then fire the real doc-switch
+    // signal — window IDENTITY changed, confirmed via CFEqual, not title
+    // text (two windows can share a title; the same window's title can
+    // also change without a switch — text alone can't disambiguate either
+    // direction).
+    private func handleFocusedWindowChanged() {
+        guard let observer = axObserver, let appElement = appElement,
+              let window = Self.focusedWindow(of: appElement) else { return }
+
+        let isSameWindow = currentWindow.map { CFEqual($0, window) } ?? false
+        currentWindow = window
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        AXObserverAddNotification(observer, window, kAXTitleChangedNotification as CFString, selfPtr)
+
+        guard !isSameWindow else { return } // defensive: notification fired but AX reports the same element
+        guard let title = Self.title(of: window) else { return }
+        let path = FrontmostWatcher.documentPath(of: window)
+        onWindowChanged?(title, path)
+    }
+
+    // The current window's title text changed — not a switch. Only fires
+    // for the window we're already tracking (a stale registration on a
+    // window that's no longer focused could otherwise still deliver here).
+    private func handleTitleTextChanged(element: AXUIElement) {
+        guard let currentWindow, CFEqual(currentWindow, element) else { return }
+        guard let title = Self.title(of: element) else { return }
+        let path = FrontmostWatcher.documentPath(of: element)
+        onTitleTextChanged?(title, path)
     }
 
     private static func focusedWindow(of appElement: AXUIElement) -> AXUIElement? {
@@ -479,6 +571,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         frontmostWatcher.onDocChanged = { [sessionManager] title, path in
             sessionManager?.handleDocChanged(windowTitle: title, documentPath: path, atMs: FrontmostWatcher.nowMs())
+        }
+
+        frontmostWatcher.onTitleTextChanged = { [sessionManager] title, path in
+            sessionManager?.handleTitleTextChanged(windowTitle: title, documentPath: path, atMs: FrontmostWatcher.nowMs())
         }
 
         frontmostWatcher.start()

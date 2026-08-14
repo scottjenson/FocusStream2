@@ -49,6 +49,19 @@ final class SessionManager {
         )
         lastKnownApp = (appName, bundleId, windowTitle, documentPath)
         print("[NC session] open app=\(appName) title=\(windowTitle ?? "(no title)") ts=\(atMs)")
+        maybeStartPathResolution(for: current!)
+    }
+
+    // Shared by openSession/handleDocChanged/handleTitleTextChanged: if
+    // AXDocument already gave us a real path, there's nothing to resolve —
+    // it's ground truth and free. Otherwise, if the title looks like it
+    // could name a real file, mark this session eligible for the
+    // heartbeat-driven Spotlight resolution attempt (see accrueHeartbeat).
+    private func maybeStartPathResolution(for session: AppSession) {
+        guard session.documentPath == nil else { return }
+        let fragment = DocPathResolver.filenameFragment(fromTitle: session.windowTitle ?? "")
+        guard !fragment.isEmpty else { return }
+        session.pathResolutionAttempts = 0
     }
 
     // Closes the current session (if any) with the given reason, persists
@@ -138,11 +151,53 @@ final class SessionManager {
             let bundleId = session.bundleId
             session.snapshotTask = Task { await SnapshotCapture.capture(sessionId: sessionId, bundleId: bundleId) }
         }
+
+        maybeAttemptPathResolution(for: session)
     }
 
-    // Called from FrontmostWatcher when the AX title/doc watcher sees an
-    // in-app document change (e.g. switching files in TextEdit). Distinct
-    // from an app switch — same app stays frontmost.
+    // Rides the existing 10s heartbeat cadence rather than a dedicated
+    // timer (Scott, 2026-08-14: "ten seconds might be a reasonable
+    // compromise" given the ~8.4s measured Spotlight-indexing latency —
+    // one heartbeat after the title/doc becomes eligible won't reliably
+    // hit yet, but the second nearly always will). Capped at
+    // maxPathResolutionAttempts so sessions that will never resolve
+    // (Finder, non-filename titles) don't retry for their whole lifetime —
+    // they just persist with documentPath == nil, same as today.
+    private func maybeAttemptPathResolution(for session: AppSession) {
+        guard session.documentPath == nil else { return }
+        guard session.pathResolutionTask == nil else { return } // already in flight
+        guard session.pathResolutionAttempts < AppSession.maxPathResolutionAttempts else { return }
+
+        let fragment = DocPathResolver.filenameFragment(fromTitle: session.windowTitle ?? "")
+        guard !fragment.isEmpty else { return }
+
+        session.pathResolutionAttempts += 1
+        let attempt = session.pathResolutionAttempts
+        let sessionId = session.id
+        session.pathResolutionTask = Task { [weak self, weak session] in
+            let resolved = await DocPathResolver.resolve(fragment: fragment)
+            session?.pathResolutionTask = nil
+            guard let resolved else {
+                print("[NC docpath] miss \(sessionId) attempt=\(attempt) fragment=\(fragment)")
+                return
+            }
+            // Only apply if this is still the same session the caller
+            // resolved for — it may have closed/moved on while the mdfind
+            // subprocess was running. Cheap correctness check, mirrors the
+            // "frontmost app changed before capture" guard in Snapshot.swift.
+            guard let session, self?.current === session else {
+                print("[NC docpath] resolved \(sessionId) but session no longer current, discarding: \(resolved)")
+                return
+            }
+            session.documentPath = resolved
+            print("[NC docpath] resolved \(sessionId) attempt=\(attempt): \(resolved)")
+        }
+    }
+
+    // Called from FrontmostWatcher when a DIFFERENT AXUIElement window
+    // becomes focused within the same app (e.g. switching from january.txt
+    // to february.txt in TextEdit) — a real doc/window switch, closes the
+    // current session and opens a new one.
     func handleDocChanged(windowTitle: String, documentPath: String?, atMs: Int64) {
         guard let session = current else { return }
         closeCurrentSession(reason: .docSwitch, atMs: atMs)
@@ -153,6 +208,27 @@ final class SessionManager {
             documentPath: documentPath,
             atMs: atMs
         )
+    }
+
+    // Called from FrontmostWatcher when the FOCUSED window's title text
+    // changes without the window itself changing (e.g. an untitled
+    // TextEdit document being named/saved: "Untitled" -> "notes.rtf") —
+    // corrects the current session's stored title/path in place. No
+    // session boundary: same window, same document, cosmetic text change
+    // only. Found 2026-08-13 (Phase 3 spike): the old handleDocChanged was
+    // firing on title text alone, so naming an untitled document produced
+    // a phantom doc-switch even though the user never left the document —
+    // see DECISIONS.md, "doc-switch false positive on title text."
+    func handleTitleTextChanged(windowTitle: String, documentPath: String?, atMs: Int64) {
+        guard let session = current else { return }
+        session.windowTitle = windowTitle
+        if let documentPath { session.documentPath = documentPath }
+        // A title-text-only change is exactly the untitled-doc-gets-saved
+        // case (DECISIONS.md, "doc-switch false positive on title text")
+        // that motivated retrying resolution here, not just at open — the
+        // filename becomes real/searchable only after the save, so the
+        // fragment we'd search on may not have existed at session-open time.
+        maybeStartPathResolution(for: session)
     }
 
     private func checkIdleSplit() {

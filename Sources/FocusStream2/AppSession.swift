@@ -51,6 +51,17 @@ final class AppSession {
     // hit and fixed by awaiting (DECISIONS.md). See Snapshot.swift.
     var snapshotTask: Task<Void, Never>?
 
+    // Best-effort Spotlight-recency path resolution (DocPathResolver.swift)
+    // for sessions where AXDocument came back empty. `pathResolutionTask`
+    // non-nil doubles as "an attempt is currently in flight" (same
+    // convention as snapshotTask) so accrueHeartbeat doesn't fire a second
+    // overlapping mdfind call while one is still running. Capped by
+    // attempts, not a wall-clock timeout, since it rides the heartbeat
+    // cadence rather than its own timer — see SessionManager.accrueHeartbeat.
+    var pathResolutionTask: Task<Void, Never>?
+    var pathResolutionAttempts = 0
+    static let maxPathResolutionAttempts = 3
+
     init(appName: String, bundleId: String, windowTitle: String?, documentPath: String?, startTimeMs: Int64) {
         self.id = UUID().uuidString
         self.appName = appName
