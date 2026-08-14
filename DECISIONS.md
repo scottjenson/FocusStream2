@@ -243,23 +243,31 @@ real gaps (e.g. Finder's current folder) but triggers a separate, visible
 Automation permission prompt per target app — doesn't scale for a tool
 meant to work across arbitrary apps.
 
-**Current approach (2026-08-14), pending live validation:** for
-document-based apps specifically (the actually-relevant population —
-Acorn, TextEdit, Preview, Office apps, not Finder/utilities), the window
-title is usually close to the real filename. `DocPathResolver.swift` uses
-Spotlight's `kMDItemLastUsedDate` recency signal as a fallback when
-AXDocument is empty: a file opened via Launch Services gets this
-timestamp set within ~1s, and Spotlight's index catches up within
-single-digit seconds (measured live: ~8.4s for one real document). No new
-TCC permission required. Triggered off title/doc-change events, retried
-on the existing 10s heartbeat cadence, capped at 3 attempts; a session
-that closes before resolution finishes just persists with no path,
-doesn't block on it.
+**Current approach, spot-validated 2026-08-14:** for document-based apps
+specifically (the actually-relevant population — Acorn, TextEdit,
+Preview, Office apps, not Finder/utilities), the window title is usually
+close to the real filename. `DocPathResolver.swift` uses Spotlight's
+`kMDItemLastUsedDate` recency signal as a fallback when AXDocument is
+empty: a file opened via Launch Services gets this timestamp set within
+~1s, and Spotlight's index catches up within single-digit seconds
+(measured live: ~8.4s for one real document). No new TCC permission
+required. Triggered off title/doc-change events, retried on the existing
+10s heartbeat cadence, capped at 3 attempts; a session that closes before
+resolution finishes just persists with no path, doesn't block on it.
+Checked directly against SQLite (not just the dashboard) on a real
+overnight capture run: 14/17 TextEdit/Preview sessions resolved a correct
+`document_path`, all 3 misses were legitimate non-document states (open
+dialog, unsaved-untitled doc, one transient nil-title window), not
+resolver failures — small single-day sample, not the full coverage sweep,
+but enough to close Phase 3's gate on this point (see PHASES.md).
+Original investigation scripts (`doc_title_resolve.py`, `DocPathProbe/`)
+live on in `spike/scratch/` if the reasoning behind this approach needs
+re-deriving.
 
-**Consequence if this doesn't reach useful coverage:** doesn't kill the
-project — app sessions can still render in the timeline (already proven)
-without click-to-reopen, an explicit scope cut. Whether that's acceptable
-vs. a browser-only pivot is Scott's call.
+**Consequence if broader coverage turns out too low to be useful:**
+doesn't kill the project — app sessions can still render in the timeline
+(already proven) without click-to-reopen, an explicit scope cut. Whether
+that's acceptable vs. a browser-only pivot is Scott's call.
 
 **Standing caution:** `tccutil reset` commands are system-wide, not scoped
 to one app or test target — confirm that's intended before running one.

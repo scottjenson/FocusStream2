@@ -150,10 +150,34 @@ shaped like FocusStream's `SessionBlock` and feeds it to an **unmodified**
 copy of `dashboard/timeline.js`, to validate the rendering model cheaply
 before committing to native scaffolding.
 
-**Status (2026-08-14):**
-- **Rendering model holds up.** Combined app+web sessions render as one
-  coherent chronological ribbon; merge/chain/container logic works correctly
-  on real app data once fed correctly-shaped input.
+**Status: gate closed 2026-08-14, deliberately incomplete.** This is a
+research prototype — closing the gate means "enough signal to move
+forward," not "no bugs remain." Real gaps are expected to keep surfacing;
+the point of Phase 4/5 is to get to an interactive prototype that finds
+and fixes them faster than static spike passes can. Checked against each
+gate criterion honestly:
+
+- **Rendering model: holds.** Combined app+web sessions render as one
+  coherent chronological ribbon; merge/chain/container logic works
+  correctly on real app data once fed correctly-shaped input.
+- **Both `source` kinds in one stream: holds.** Confirmed additive, no
+  rework of `timeline.js`.
+- **Performance at real volume: adequate, not rigorously measured.** The
+  live overnight capture run (still ongoing) produced 579 sessions
+  (459 app / 120 web) with no observed slowdown in the spike dashboard.
+  Not stress-tested beyond that.
+- **Click-to-reopen: capture-side confirmed, dashboard-side not built.**
+  `DocPathResolver`'s Spotlight-recency fallback was checked directly
+  against SQLite (not just eyeballed in the dashboard) on real TextEdit/
+  Preview sessions: 14/17 resolved a correct `document_path`, and the 3
+  misses were all legitimate non-document states (file-open dialog,
+  unsaved-untitled doc, one transient nil-title window) — not resolver
+  failures. Sample is small and single-day, not the full coverage sweep
+  originally scoped. Separately, and not yet fixed: `spike/dump_sessions.py`
+  never reads `document_path` into `sessions.json`, so the dashboard
+  itself can't click-to-reopen today even though the underlying data
+  exists — deferred to Phase 5 rather than patched into the throwaway
+  mapper now.
 - **Two real capture bugs found and fixed** in `main.swift` (app display
   name; a doc-switch false-firing on cosmetic title-text changes) — see
   DECISIONS.md.
@@ -161,37 +185,21 @@ before committing to native scaffolding.
   entirely web-shaped (URL-keyed identity, tab/opener concepts); native apps
   have no real equivalent. The spike works around this in the mapper only
   (synthetic `app://<bundleId>` URLs, composed titles) by deliberate choice,
-  to avoid forking the well-tuned `timeline.js`. Real Phase 3 native-window
-  work should revisit whether `SessionBlock` needs a native-shaped identity
-  field instead of perpetually reusing web vocabulary. Running list of
-  specific clashes: project memory (`session-block-data-clashes`).
-- **"Click to reopen" — in progress.** `kAXDocumentAttribute` alone covers
-  well under half of real app sessions, unevenly across apps. Several
-  fallbacks were tried and rejected (open-file-descriptor walk: no real
-  candidates on any tested app; `LSSharedFileList`: needs Full Disk Access,
-  a 4th sensitive permission; `AXProxy`: never carries document identity
-  AXDocument didn't already have; AppleScript: recovers some gaps but
-  triggers a visible per-app Automation permission prompt — doesn't scale).
-  Current approach, built 2026-08-14 and pending live validation: for
-  document-based apps specifically (Acorn, TextEdit, Preview, Office apps —
-  the actually-relevant population, not Finder/utilities), the window title
-  is close to the real filename. `DocPathResolver.swift` uses Spotlight's
-  `kMDItemLastUsedDate` recency signal (a file opened via Launch Services
-  gets this timestamp set within ~1s; Spotlight's index catches up in
-  single-digit seconds) as a fallback when AXDocument is empty, triggered
-  off title/doc-change events and retried on the existing 10s heartbeat
-  cadence, capped at 3 attempts. No new TCC permission required. Real-world
-  coverage across a full day's mixed use is the next thing to measure.
+  to avoid forking the well-tuned `timeline.js`. Carried into Phase 5 rather
+  than resolved here.
 
-**If the coverage turns out too low to be useful:** app sessions can still
-render in the timeline (already proven) without supporting click-to-reopen —
-an honest scope cut, not an abandoned phase. Whether that's still worth
-pursuing vs. reverting to a browser-only scope is Scott's call to make
-explicitly.
+**Accepted as open, carried forward rather than blocking:** full-day
+coverage sweep for `DocPathResolver`, dashboard-side path wiring, and the
+`SessionBlock` native-identity question all move to Phase 5 (or get
+revisited if Phase 4 surfaces something sharper). The overnight capture
+LaunchAgent is left running — no reason to stop it; more real data only
+helps later phases.
 
 ---
 
 ## Phase 4 — Global hotkey + Expose-style overlay
+
+**Status: starting 2026-08-14**, following Phase 3 gate closure above.
 
 **Goal:** The actual product moment this whole project exists to reach — a
 system-wide hotkey (held anywhere in the OS) pops a borderless panel showing
