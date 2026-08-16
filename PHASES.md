@@ -291,15 +291,32 @@ rather than building sync machinery preemptively.
 
 **Sequencing:** fork happens first, before any source-aware branching work
 (5b below) — branching a file you're about to fork means redoing that work
-twice. Copy `dashboard/` into this repo, then edit the copy.
+twice.
+
+**Fork done (2026-08-16).** `index.html`, `dashboard.js`, `timeline.js`,
+`transit.js` copied from `spike/dashboard/` into `Sources/Dashboard/` —
+byte-identical at copy time, now this project's own maintained files.
+`spike/dashboard/` (including its `sessions.json` dump and 335-file
+snapshot copy — a subset of the real, permanent `~/.focusstream2/
+snapshots/` store, not a second independent collection) and
+`spike/dump_sessions.py` were deleted: both were one-time bridges to prove
+the rendering model cheaply before committing to real scaffolding (Phase
+3's stated purpose), and that job is done — `Sources/Dashboard/` is now
+the real target, and what it needs next is a *live* data path (5a/5c
+below), not a better static-JSON dumper, so keeping the old dump script
+around would have meant maintaining a tool with no future use rather than
+a useful fixture.
 
 **Scope, from the call-site audit (2026-08-15):**
 
-- **5a — Mapper fix.** Pass `document_path` through into the session JSON
-  (the live-data successor to `dump_sessions.py`'s `map_row()`, which
-  currently omits it entirely — the literal cause of "click to reopen does
-  nothing for app rows" from Phase 3). Small, unblocks nothing else, do
-  first.
+- **5a — Live data path.** `Sources/Dashboard/` currently has no data
+  source at all (the JSON-dump path it was fed from is deleted). Needs a
+  replacement that includes `document_path` (the mapper never carried it —
+  the literal cause of "click to reopen does nothing for app rows" from
+  Phase 3) and, per Phase 4's still-open question, a decision on whether
+  the webview reloads/re-dumps on each hotkey trigger or stays warm and
+  gets pushed fresh data — this is the same bridge-design question as 5c
+  below, worth deciding once for both rather than twice.
 - **5b — Source-aware identity/display pass.** Branch `hostOf()`,
   `siteNameOf()`'s call sites, admission filters (`s.url` truthiness
   gates), and search/grouping (`dashboard.js`'s `matches()`/`byUrl`) on

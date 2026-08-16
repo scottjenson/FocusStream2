@@ -11,80 +11,42 @@
 //
 // Wrapped in an IIFE so nothing leaks into dashboard.js's global scope;
 // dashboard.js hands us the session list via window.renderTimeline().
+//
+// Scoring (session -> score/band) and assembly (sessions -> parsed/merged/
+// containerized threads) split out to scoring.js/assembly.js (2026-08-15,
+// file-size pass: see HISTORY.md) — this file keeps layout, paint, and
+// interaction (zoom/pan, card expand, gap-drag), which stayed together
+// because that state is genuinely one coupled subsystem, not artificially
+// glued.
+
+import {
+  hasEarnedHigh,
+  scoreSession,
+  attendedSeconds,
+  bandFor,
+  hostOf,
+  fmtDuration,
+  hourNum,
+  fmtHour,
+  fmtClock,
+} from "./scoring.js";
+import {
+  VISIT_GAP_MS,
+  parseSessions,
+  assembleThreads,
+  threadsByDay,
+  labelKeyOf,
+  computeHostNames,
+  tipDataOf,
+  dayStartOf,
+  nextDayStart,
+  prevDayStart,
+} from "./assembly.js";
 
 (() => {
   const log = (...args) => console.log("[FS timeline]", ...args);
 
-  // --- Score (spec §6). ⚠ Provisional weights inherited from Desktop4's
-  // demo-tuned values — expected to be revisited against real data.
-  const W_COPY = 150; // shared by cut — same weight, one constant (copyCutWeight below)
-  const W_PASTE = 80;
-  const W_DOWNLOAD = 200;
-  const KBD_CAP = 200; // 1 point per keystroke, capped: composition ≈ copy-tier
-  // Floor-attended copy/cut discount (spec §6, 2026-08-02): at ≤2 heartbeats
-  // attended, a copy/cut is copying-in-passing (stray selection, SMS 2FA
-  // code) — W_COPY/W_CUT alone was crossing MED_SCORE regardless of
-  // context. Drops to W_PASTE's tier, same as paste already gets. Gates on
-  // attended time only — kbd count has no natural noise/signal split.
-  const COPY_CUT_FLOOR_ATTENDED_S = 20;
-  // "The read" premium (spec §6, 2026-07-15): per active scroll window, ONLY
-  // on scrollable pages — app-style SPAs (feeds, Maps, Gemini) scroll inner
-  // containers and read scrollable=false, so the gate excludes exactly the
-  // grazing/churn false positives. Tuned offline against a real day: W=5
-  // promoted one block (a read article); W=3 rescued nothing.
-  const W_SCROLL = 5;
-  // The traversal term (spec §6 Score v1, 2026-07-24): thread assembly adds
-  // this per JOIN — machinery navigations and returns alike — on top of the
-  // summed member totals. Multiple committed page views are intent the
-  // per-signal totals can't see; the joins counted are exactly the
-  // survivors of the SPA debounce, blip, and transit filters, so
-  // view-state churn and redirect machinery contribute nothing. No
-  // user-act gate (rejected on data — plans). Single-day-validated;
-  // retest before tuning (watch list).
-  const W_NAV = 50;
-  const HIGH_SCORE = 1000;
-  const MED_SCORE = 150;
-
-  // "Earned" vs. "accumulated" HIGH (2026-08-06, exploratory — see plans):
-  // a thread's tier is the band of the SUMMED fragments (spec §6
-  // Aggregation), which conflates two different shapes of intent — one
-  // fragment that was HIGH on its own (a real, concentrated moment) vs.
-  // several lesser fragments piling up via revisits/W_NAV traversal until
-  // the sum crosses HIGH_SCORE. A week's data showed these are NOT
-  // proxies for each other (only 4/35 HIGH containers that week had an
-  // individually-HIGH member) — earned HIGH is rare and worth marking.
-  function hasEarnedHigh(e) {
-    const members = e.members ? e.members.flatMap((m) => m.members || [m]) : [e];
-    return members.some((m) => m.score >= HIGH_SCORE);
-  }
-
   const HOUR = 3600 * 1000;
-  // Visit-merge gap limit: a brief tab-away stays the same visit; coming
-  // back after minutes of absence is a NEW visit (interruption-by-absence).
-  const VISIT_GAP_MS = 5 * 60 * 1000;
-  // Container chains bridge longer gaps on gap-audio testimony (revised
-  // 2026-07-24; was audible-dominated bookends): the resuming fragment's
-  // audibleSinceTs must predate the gap — the tab's own audio testifies
-  // the context never ended while the user was off on a whiteboard
-  // (spec §6 containers).
-  // Currently equals FENCE_BRIDGE_GAP_MS below by coincidence, not by
-  // reference (rules audit, 2026-08-06 — WATCHLIST.md "Time-threshold sprawl"):
-  // this is a fact about the TAB (its audio never stopped); the fence
-  // constant is a fact about the USER (how long a break reads as leaving
-  // the machine). Keep them independently tunable — retune one without
-  // assuming the other should follow.
-  const AUDIO_BOOKEND_GAP_MS = 30 * 60 * 1000;
-  // Adjacent-container chaining (spec §6, 2026-08-02): detectContainers only
-  // ever chains RAW fragments — two already-assembled same-host containers
-  // (or a container and a leftover merged visit) sitting a few minutes
-  // apart never get a second look, so a returning-to-LinkedIn pattern with
-  // brief step-aways reads as unrelated blocks. Looser than VISIT_GAP_MS
-  // (chaining assembled threads is a coarser claim than chaining raw
-  // fragments) but tighter than AUDIO_BOOKEND_GAP_MS (no audio evidence
-  // requirement at this level) — no natural cliff in a week's gap
-  // distribution (9s–29min, smooth), so this is a judgment call pending
-  // more data (story: decisions/timeline_design.md).
-  const CONTAINER_CHAIN_GAP_MS = 10 * 60 * 1000;
 
   // --- Layout (px). The timeline is the PRIMARY view (spec §6) — sized
   // for a NORMAL day (spec §6, halved again 2026-07-17 on real data):
@@ -144,58 +106,108 @@
   // Swivel (Stage Manager-ish, 2026-08-11 deepened per Scott's "dominoes"
   // framing): EACH card rotates independently around its OWN left edge —
   // there is no shared deck anchor. rotateY(CARD_SWIVEL_DEG) (positive —
-  // 2026-08-11 correction: negative had the left edge receding and the
-  // right edge frontmost, backwards) around transform-origin: left keeps
-  // the card's own left edge frontmost and swings its RIGHT edge back in
-  // Z, which both (a) foreshortens its own projected width to well under 50%
-  // of
-  // CARD_W (cos(65°) ≈ 0.42) and (b) is what makes tight left-edge spacing
-  // read as a physical overlapping stack rather than cards floating apart
-  // — CARD_STEP (how far each card's own left edge sits from the previous
-  // one) is deliberately narrower than the foreshortened width, so a card
-  // visually overlaps/obscures the start of its neighbor (magnify-on-hover,
-  // Stage 2, is what un-hides it). Both tuned by eye, not derived.
-  const CARD_SWIVEL_DEG = 65;
-  // Perspective depth, RATIO not a fixed px value (2026-08-11, corrected
-  // AGAIN — see index.html .card comment for the fix history; this was
-  // fix #4 for rotation-consistency, not #3). A large fixed perspective
-  // (an earlier pass tried 8000px) kills convergence almost entirely —
-  // cards read as horizontally SQUASHED rather than rotated (Scott's
-  // catch: "no skewing... don't look like rotated cards at all"). A SHORT
-  // fixed perspective (900px, the previous value here) does give every
-  // card an IDENTICAL PROJECTED WIDTH regardless of tier (verified
-  // empirically) — but width was the wrong thing to verify: it does NOT
-  // give every card the same VERTICAL convergence ratio (far edge length ÷
-  // near edge length), because a taller box's far corners sit at a larger
-  // absolute Z at the same rotation angle, and Z ÷ a FIXED perspective
-  // distance is what actually drives foreshortening — bigger box, bigger
-  // Z, more foreshortening, even though the rotation angle and projected
-  // width both matched. This is what Scott's screenshot caught: HIGH
-  // converged hard (far edge ≈67% of near edge) while LOW barely converged
-  // at all (≈86%) — confirmed by hand-deriving the CSS perspective-
-  // projection formula, not by eye. The actual fix: perspective must scale
-  // WITH each card's own height, so the Z÷perspective RATIO — not either
-  // value alone — stays constant across tiers. CARD_PERSPECTIVE_RATIO is
-  // that constant (perspective_px = height × CARD_PERSPECTIVE_RATIO,
-  // computed per-card in paintCards); chosen so HIGH (height 260) lands on
-  // the same 900px this constant used to be fixed at, leaving HIGH's own
-  // look unchanged and correcting LOW/MEDIUM to match it instead.
-  const CARD_PERSPECTIVE_RATIO = 900 / 260;
+  // right edge recedes in Z, left edge stays frontmost) both (a)
+  // foreshortens the card's own projected width well under 50% of CARD_W
+  // and (b) is what makes tight left-edge spacing read as a physical
+  // overlapping stack rather than cards floating apart — CARD_STEP
+  // (how far each card's own left edge sits from the previous one) is
+  // deliberately narrower than the foreshortened width, so a card visually
+  // overlaps/obscures the start of its neighbor (the hover-gap effect,
+  // Stage 5, is what un-hides it).
+  //
+  // Pivot is a SHARED point, not each card's own edge (2026-08-15): fixed
+  // at CARD_PIVOT_Y_FRAC × the deck's max height, the same absolute Y for
+  // every tier — a per-card pivot (each card's own top/center/bottom)
+  // always traded one edge's alignment for the other's, since shorter and
+  // taller cards' edges sit at different absolute heights once rotated
+  // around their own box. swivelPivotPx(cardTopAbs) converts the shared
+  // fraction into each card's own local pivot Y in px (transform-origin/
+  // perspective-origin are relative to each element's own box, so the
+  // shared value can't be written as a plain CSS %). See
+  // plans/stack-ribbon.md Stage 5 for the exploration behind 0.8.
+  const CARD_PIVOT_Y_FRAC = 0.8;
+  const CARD_SWIVEL_DEG = 64;
+  // LOW rotates 10° less than every other tier (2026-08-15) — a small
+  // deliberate exception on top of the shared pivot above, not a per-tier
+  // angle map (that fights the shared pivot — see git history for why one
+  // was tried and reverted). swivelDegFor(band) is the one place this
+  // applies.
+  const CARD_SWIVEL_DEG_LOW_DELTA = -10;
+  function swivelDegFor(band) {
+    return band === "low" ? CARD_SWIVEL_DEG + CARD_SWIVEL_DEG_LOW_DELTA : CARD_SWIVEL_DEG;
+  }
+  // Perspective depth, RATIO not a fixed px value (2026-08-11 — see
+  // index.html's .card comment for why a fixed px value is wrong): must
+  // scale WITH each card's own height so the Z÷perspective ratio — not
+  // perspective alone — stays constant across tiers, or a taller card
+  // converges harder than a shorter one at the identical rotation angle.
+  // CARD_PERSPECTIVE_RATIO is that constant (perspective_px = height ×
+  // ratio, computed per-card in paintCards).
+  const CARD_PERSPECTIVE_RATIO = 6.0;
   // px between consecutive cards' own left edges — deliberately less than
   // even the smallest tier's own width (LOW ≈163px post-CARD_ASPECT) so
-  // any tier adjacency still overlaps into a stack. Tightened to a third
-  // (2026-08-11, Scott: "should be lining up on top of each other") — was
-  // 60.
-  const CARD_STEP = 20;
-  // Stage 4 (2026-08-12, first cut): LOW cards advance by a tighter step
-  // than HIGH/MEDIUM, so a run of LOW cards compacts horizontally — same
-  // motivation as the old fence/stick mechanism (free up room for the
-  // cards that matter), but as a passive spacing difference rather than an
-  // interactive collapse hiding content behind a click. Started at a flat
-  // 50% of CARD_STEP (Scott's "let's just start simply" answer, not
-  // derived) — retune by feel, and revisit if LOW becomes hard to target
-  // individual cards in a dense run. See plans/stack-ribbon.md Stage 4.
-  const CARD_STEP_LOW = CARD_STEP * 0.5;
+  // any tier adjacency still overlaps into a stack. Uniform across all
+  // tiers (Stage 5) — the hover-gap effect (CARD_GAP_* below) earns back
+  // browsability at this tight a pitch. Retune by feel.
+  const CARD_STEP = 10;
+  // Converts the shared CARD_PIVOT_Y_FRAC into one card's own local pivot
+  // Y in px — can't be a CSS `%` since that's relative to the element's
+  // own box, not the shared deck height. cardTopAbs is this card's own top
+  // edge in the deck's coordinate space (`maxH - cardHeight`).
+  function swivelPivotPx(cardTopAbs) {
+    return CARD_TIER_H.high * CARD_PIVOT_Y_FRAC - cardTopAbs;
+  }
+  // Hover-gap effect (Stage 5, 2026-08-15 — see plans/stack-ribbon.md
+  // Stage 5 and decisions/timeline_design.md for the full design
+  // discussion this implements). Exactly ONE card is ever offset from its
+  // rest position at a time — the "traveling" card — determined purely by
+  // which gap (between two consecutive rest-position left edges) the
+  // cursor currently falls in. Its offset is a PURE function of cursor X
+  // within that gap (lerp, not a chase/velocity/spring model), and moves
+  // AGAINST the cursor's direction, not with it (corrected 2026-08-15
+  // after the first cut shipped the two moving the same way — Scott's
+  // catch): cursor at the gap's near (just-arrived-from) edge → card is at
+  // its FURTHEST offset, still reaching back toward where the cursor came
+  // from; cursor at the gap's far edge (about to hand off) → offset has
+  // eased back to 0, since the card has fully returned to meet the
+  // NEXT gap's handoff at its own rest slot. This directly implements the
+  // design's two load-bearing decisions: (1) cursor and card move toward
+  // each other, which is what keeps the physical mouse-travel to hand
+  // focus to the next card small (the card closes part of the distance
+  // too — the Mac-Dock-genie reference), and (2) handoff at a gap
+  // boundary is a hard snap — the traveling card's position is always
+  // exactly what the formula says for the CURRENT cursor X, so there's no
+  // independently-animated region for the cursor to cross through (that
+  // crossing mismatch was the flicker mechanism the naive "push the
+  // neighbor open" version hit).
+  // CARD_GAP_MAX_PX is how far the traveling card can shift, i.e. how much
+  // extra breathing room hovering opens up — deliberately NOT the same as
+  // CARD_STEP (the rest pitch): it can exceed it, since the card is
+  // moving INTO the space beyond its immediate neighbor's rest edge, not
+  // just closing the gap to it. Started at 48 (2026-08-15); raised to 4x
+  // (192) same day on the (mistaken, since-fixed — see updateCardGap's
+  // comment) belief the gap itself was too small; once the piles-are-
+  // fixed rebuild made the true gap visible, 192 read as too much and was
+  // halved back down to 96, same day. Still a feel knob, not derived.
+  //
+  // It's ALSO the fixed distance the "right pile" (every card right of
+  // the traveling one) sits shifted by, the whole time a gap is active —
+  // NOT a live/animated value for the pile (2026-08-15 rebuild, Scott's
+  // catch: the first two cuts re-shifted the right pile every frame in
+  // lockstep with the traveling card, so the gap between them never
+  // actually opened — no separation, since both moved together). The
+  // pile only ever steps (not eases) when the traveling card itself
+  // changes at a handoff; see applyCardTransform/updateCardGap below for
+  // the full "piles are fixed, only the traveling card moves" model.
+  const CARD_GAP_MAX_PX = 96;
+  // Half of CARD_GAP_MAX_PX (2026-08-15, centering fix): the gap is now
+  // split evenly around the cursor instead of anchored to the left pile's
+  // rest position — see updateCardGap/applyCardTransform below for the
+  // "both piles shift, traveling card lerps between them" model this
+  // drives. Kept as its own named constant (not computed inline at each
+  // call site) so the "this is a half-distance, not the full gap" intent
+  // stays legible everywhere it's used.
+  const CARD_GAP_HALF_PX = CARD_GAP_MAX_PX / 2;
   // Reserved band below the card deck for cardHoverText (2026-08-11 follow-
   // up: on-face .card-label retired, site name/meta/top-page now show as
   // plain text under the hovered card instead). #ribbon-wrap sets
@@ -349,40 +361,6 @@
   const STRIP_RANK = { low: 1, medium: 2, high: 3 };
   const STRIP_BAND = [null, "low", "medium", "high"];
 
-  // Measured attention: active windows OR audible playback (max, not sum —
-  // same-frame video counts in both; audible catches cross-origin embeds).
-  function attendedSeconds(s) {
-    return Math.max((s.heartbeats || 0) * 10, Math.round((s.audibleMs || 0) / 1000));
-  }
-
-  function scoreSession(s) {
-    const a = s.activity || {};
-    const attended = attendedSeconds(s);
-    const copyCutWeight = attended <= COPY_CUT_FLOOR_ATTENDED_S ? W_PASTE : W_COPY;
-    return (
-      attended +
-      copyCutWeight * (a.copy || 0) +
-      copyCutWeight * (a.cut || 0) +
-      W_PASTE * (a.paste || 0) +
-      W_DOWNLOAD * (a.download || 0) +
-      Math.min(a.keyboard || 0, KBD_CAP) +
-      (s.scrollable ? W_SCROLL * (a.scroll || 0) : 0)
-    );
-  }
-
-  const bandFor = (score) =>
-    score >= HIGH_SCORE ? "high" : score >= MED_SCORE ? "medium" : "low";
-
-  // "www." is scan noise — stripped BEFORE hashing/grouping, so www and
-  // naked variants share one identity (color, runs, labels).
-  function hostOf(s) {
-    try {
-      return new URL(s.url).hostname.replace(/^www\./, "");
-    } catch {
-      return "";
-    }
-  }
-
   // Monochrome & favicons (spec §6, 2026-08-07): identity and importance
   // are fully decoupled. Importance is luminance + height; identity is the
   // favicon. Hue identity (Kelly palette, hostColorOrder registry/
@@ -407,6 +385,14 @@
   // rather than a helpful one (2026-08-08).
   const TIER_FILL = { low: LOW_FILL, medium: MEDIUM_FILL, high: HIGH_FILL };
   const TIER_RIM = { low: LOW_RIM, medium: MEDIUM_RIM, high: HIGH_RIM };
+  // Gap-card highlight (2026-08-15, handoff-disambiguation): card content
+  // (page screenshots) can be near-white or near-black, so a plain border
+  // color alone can vanish against either extreme. Dark navy border reads
+  // against light pages; the bright blue box-shadow glow (CSS, see
+  // .card.gap-active in index.html) is what carries it against dark pages.
+  // Started as pure red for a visibility smoke-test (2026-08-15); this is
+  // the follow-up "make it professional" pass.
+  const GAP_ACTIVE_BORDER = "#0B2E6B";
   // Collapsed fence sticks: solid, borderless, darker than LOW_FILL — a 3px
   // stick is nearly all rim if it keeps the 1px outline, and the fence
   // should whisper (visible but very subtle).
@@ -416,101 +402,11 @@
   // clipped by the block's own edge when too narrow/short to fit — sizing
   // lives in CSS (.blk .fav) since JS no longer gates on it.
 
-  function fmtDuration(ms) {
-    const secs = Math.round(ms / 1000);
-    if (secs < 60) return secs + "s";
-    const mins = Math.floor(secs / 60);
-    if (mins < 60) return mins + "m" + String(secs % 60).padStart(2, "0") + "s";
-    // Hour scale drops seconds: "3h49m", not "229m00s" — a multi-hour away
-    // span is read at minute precision (spec §6 gap plates).
-    return Math.floor(mins / 60) + "h" + String(mins % 60).padStart(2, "0") + "m";
-  }
-
-  function hourNum(t) {
-    const h = new Date(t).getHours();
-    return h % 12 === 0 ? 12 : h % 12;
-  }
-
-  function fmtHour(t) {
-    return `${hourNum(t)}${new Date(t).getHours() < 12 ? "am" : "pm"}`;
-  }
-
-  function fmtClock(t) {
-    return new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  }
-
-  // Two-section tooltip data (spec §6, 2026-07-18): a user section (bold
-  // site name, start + duration, member pages sorted by score) and a debug
-  // section gated by TIP_DEBUG. Every string here is page-controlled — the
-  // renderer (fillTip) lands them via textContent only, never innerHTML.
+  // Two-section tooltip display (spec §6, 2026-07-18): tipDataOf
+  // (assembly.js) builds the data; TIP_DEBUG/TIP_TITLES_MAX here are
+  // purely display concerns (whether/how much of it fillTip shows).
   const TIP_DEBUG = true; // demo period: scores + signals visible; flip off for normal use
   const TIP_TITLES_MAX = 8;
-  // Untitled pages fall back to the URL, which can be a 2000-char OAuth
-  // monster — cap every listed string (display truncation is CSS ellipsis;
-  // this bounds what we store on the element). Module-level: both the page
-  // dedupe below and tipDataOf's debug section need it.
-  const cap = (t) => (t.length > 80 ? t.slice(0, 80) + "…" : t);
-  // Flatten a thread (container/merged-visit/lone session) to its member
-  // pages, cleaned and deduped by title (best score wins) — used by the
-  // tooltip's page list.
-  function dedupedPagesOf(e, siteName) {
-    // A container's fragments can themselves be merged visits — flatten to
-    // the underlying pages so callers see what was actually read.
-    const members = e.members ? e.members.flatMap((m) => m.members || [m]) : [e];
-    // Page titles carry noise callers shouldn't see: leading unread
-    // counters ("(379) …" — they also churn, defeating dedupe) and the
-    // boilerplate site-name segment ("… - YouTube") that the bold headline
-    // already states. Both stripped generically, front or back position
-    // (same separator alphabet as siteNameOf).
-    const esc = siteName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const clean = (t) =>
-      t
-        .replace(/^\(\d+\)\s*/, "")
-        .replace(new RegExp(`\\s+[-–—|·/]\\s+${esc}\\s*$`), "")
-        .replace(new RegExp(`^${esc}\\s+[-–—|·/]\\s+`), "");
-    const byTitle = new Map(); // dedupe: one entry per title, best score wins
-    for (const m of members) {
-      const t = cap(clean(m.title || m.url || ""));
-      if (!t) continue;
-      const prev = byTitle.get(t);
-      if (!prev || m.score > prev.score) byTitle.set(t, m);
-    }
-    let pages = [...byTitle.entries()]
-      .map(([title, m]) => ({ title, score: m.score, band: m.band }))
-      .sort((a, b) => b.score - a.score);
-    // A lone page repeating the site name says nothing — drop it.
-    if (pages.length === 1 && pages[0].title === siteName) pages = [];
-    return pages;
-  }
-
-  function tipDataOf(e, siteName, ctx) {
-    const pages = dedupedPagesOf(e, siteName);
-    const debug = [
-      e.children
-        ? `container: ${e.members.length} visits` +
-          (e.children.length
-            ? ` + ${e.children.length} excursions inside`
-            : " (interruptions outside the browser)")
-        : e.members
-          ? `${e.members.length} pages merged`
-          : "",
-      Object.entries(e.activity || {})
-        .filter(([, v]) => v)
-        .map(([k, v]) => `${k} ${v}`)
-        .join(" · "),
-      // Exact wall-clock span stays here as ground truth (spec §6 hour axis).
-      `score ${Math.round(e.score)} (${e.band}) · attended ${attendedSeconds(e)}s · ` +
-        `${fmtClock(e.startTime)} – ${fmtClock(e.endTime)}`,
-      cap(e.url || ""),
-    ].filter(Boolean);
-    return {
-      siteName,
-      meta: `${fmtClock(e.startTime)} · ${fmtDuration(e.durMs)}`,
-      pages,
-      ctx: ctx || "",
-      debug,
-    };
-  }
 
   // Admission filter, display rung (spec §3). The predicate and its knobs
   // moved to shared/transit.js (2026-07-24): the service worker applies the
@@ -518,615 +414,10 @@
   // two sides can never drift.
   const { isTransit } = FS_TRANSIT;
 
-  // Day window (spec §6, 2026-07-16): the ribbon shows ONE local calendar
-  // day. A session belongs to the day it ENDS in — midnight-straddlers are
-  // rare and short, since tab switches finalize. setHours (not epoch math)
-  // keeps midnights honest across DST.
-  function dayStartOf(t) {
-    const d = new Date(t);
-    d.setHours(0, 0, 0, 0);
-    return d.getTime();
-  }
-  function nextDayStart(t) {
-    const d = new Date(t);
-    d.setHours(24, 0, 0, 0);
-    return d.getTime();
-  }
-  function prevDayStart(t) {
-    const d = new Date(t);
-    d.setHours(-24, 0, 0, 0);
-    return d.getTime();
-  }
+  // viewDayStart (spec §6, 2026-07-16): the ribbon shows ONE local calendar
+  // day; day-navigation UI (week strip, prev/next) lives here and owns this
+  // value, passing it into assembly.js's parseSessions explicitly.
   let viewDayStart = dayStartOf(Date.now());
-
-  // Tab trees (spec §3/§6, 2026-07-19): capture stores the raw opener edge
-  // (session.openerTabId); display resolves each tab to its tree ROOT and
-  // threads chain per tree — "one tab and its spawn" (the feed pattern:
-  // videos middle-clicked into their own tabs are one journey). Edges are
-  // read from ALL stored sessions — an edge is a fact about the tab, not
-  // the day, and transit-filtered sessions still testify (a filtered hop
-  // can be the link between a grandchild and the root). An edgeless tab is
-  // a tree of one, so cold tabs and pre-opener data stay flat.
-  // Raw edges kept for the spawn-edge dominance discount (spec §6,
-  // 2026-07-25): the discount walks the opener PATH, not the resolved
-  // root — same-tree via a common ancestor is not spawn testimony.
-  let openerEdges = new Map();
-  function treeRootsOf(sessions) {
-    const opener = new Map();
-    for (const s of sessions) {
-      if (s.tabId != null && s.openerTabId != null) opener.set(s.tabId, s.openerTabId);
-    }
-    openerEdges = opener;
-    const roots = new Map();
-    return function rootOf(id) {
-      if (roots.has(id)) return roots.get(id);
-      const seen = new Set();
-      let t = id;
-      while (opener.has(t) && !seen.has(t)) {
-        seen.add(t);
-        t = opener.get(t);
-      }
-      seen.add(id);
-      for (const v of seen) roots.set(v, t);
-      return t;
-    };
-  }
-
-  function parseSessions(sessions) {
-    const from = viewDayStart;
-    const to = nextDayStart(viewDayStart);
-    const rootOf = treeRootsOf(sessions);
-    const inDay = sessions.filter((s) => s.endTime >= from && s.endTime < to && s.url);
-    const transits = inDay.filter(isTransit);
-    if (transits.length) log(`transit filter dropped ${transits.length} sessions`);
-    // Exit inheritance (spec §6, 2026-07-24): dropping a transit stub must
-    // not drop its boundary testimony. A stub that would have machinery-
-    // joined its same-tab SAME-HOST predecessor is that run's true TAIL —
-    // and a visit's exit is its last member's exit — so the predecessor
-    // inherits the stub's endReason (overlay only; stored sessions stay
-    // untouched). The host test carries the full join conditions: a
-    // foreign-host stub (a link-out bounce) was never a would-be member
-    // and must not manufacture succession licenses or departure testimony.
-    // Without this a 3s next-video stub carries the run's tab_closed away
-    // with it and the next queued tab can't succession-join (the Castella
-    // specimen, plans); a stub ending tab_hidden likewise bequeaths honest
-    // departure testimony for container guard 1.
-    const inheritedExit = new Map(); // kept session id -> exit from dropped tail stubs
-    const runTail = new Map(); // tabId -> { keeperId, end, reason, host } of the tab's live run
-    for (const s of [...inDay].sort((a, b) => a.startTime - b.startTime)) {
-      if (s.tabId == null) continue;
-      const t = runTail.get(s.tabId);
-      if (!isTransit(s)) {
-        runTail.set(s.tabId, { keeperId: s.id, end: s.endTime, reason: s.endReason, host: hostOf(s) });
-      } else if (
-        t &&
-        t.keeperId != null &&
-        t.host === hostOf(s) &&
-        MACHINERY_BOUNDARY.has(t.reason) &&
-        s.startTime - t.end < CONTINUATION_GAP_MS
-      ) {
-        inheritedExit.set(t.keeperId, s.endReason);
-        runTail.set(s.tabId, { keeperId: t.keeperId, end: s.endTime, reason: s.endReason, host: t.host });
-      } else {
-        // A stub that DIDN'T continue the run starts no run of its own —
-        // it still occupies the tab slot so a later session can't inherit
-        // across it.
-        runTail.set(s.tabId, { keeperId: null, end: s.endTime, reason: s.endReason });
-      }
-    }
-    return inDay
-      .filter((s) => !isTransit(s))
-      .map((s) => {
-        const score = scoreSession(s);
-        return {
-          ...s,
-          endReason: inheritedExit.get(s.id) ?? s.endReason,
-          host: hostOf(s),
-          score,
-          band: bandFor(score),
-          durMs: s.endTime - s.startTime,
-          treeId: s.tabId != null ? rootOf(s.tabId) : undefined,
-        };
-      })
-      .sort((a, b) => a.startTime - b.startTime);
-  }
-
-  // Same-host visit merging (spec §6): three merge licenses, all strict-
-  // adjacency (nothing between members to hide):
-  //   1. LOW rule (2026-07-15): consecutive same-host LOW events with gaps
-  //      < VISIT_GAP_MS merge — a fragmented-but-engaged session (Maps
-  //      pans, Gmail puttering) earns its combined stature.
-  //   2. Continuation rule (2026-07-18): same-tab same-host fragments whose
-  //      boundary is navigation machinery (spa_navigation/navigated —
-  //      attention never left the tab) merge REGARDLESS of band. Three
-  //      back-to-back YouTube videos are one watch, not three slivers.
-  //   3. Succession rule (2026-07-24): same-TREE same-host fragments whose
-  //      boundary is tab_closed merge REGARDLESS of band — closing a
-  //      finished tab to land on the next queued same-host tab is
-  //      cross-tab machinery, not departure (the middle-click batch
-  //      pattern: one session across the tabs it spawned; the tree key is
-  //      the intent test).
-  // Individually-HIGH events never merge — they split the run and stand
-  // alone (a block that's HIGH by itself owns its story). tab_hidden
-  // boundaries never merge under rules 2/3: the user actually left, which
-  // is container territory. Scored and banded on the MERGED totals.
-  const CONTINUATION_GAP_MS = 30_000; // sanity bound; machinery gaps are ~0
-  const MACHINERY_BOUNDARY = new Set(["spa_navigation", "navigated"]);
-  function mergeVisits(events) {
-    const out = [];
-    let run = [];
-    const flush = () => {
-      if (!run.length) return;
-      if (run.length === 1) {
-        out.push(run[0]);
-      } else {
-        const activity = {};
-        let heartbeats = 0;
-        let audibleMs = 0;
-        let durMs = 0;
-        for (const e of run) {
-          heartbeats += e.heartbeats || 0;
-          audibleMs += e.audibleMs || 0;
-          durMs += e.durMs;
-          for (const [k, v] of Object.entries(e.activity || {})) {
-            if (v) activity[k] = (activity[k] || 0) + v;
-          }
-        }
-        const top = run.reduce((a, b) => (b.score > a.score ? b : a));
-        const merged = {
-          id: "v" + run[0].id,
-          url: top.url, // click target: the visit's top-scoring page
-          favIconUrl: top.favIconUrl, // same member as the click target (spec §6, 2026-08-07)
-          // Snapshot candidates in score order (spec §6): the tooltip shows
-          // the best member that HAS a picture — sub-10s stubs can win the
-          // top score (flush-inflated attended) yet are never photographed.
-          snapIds: [...run].sort((a, b) => b.score - a.score).map((m) => m.id),
-          title: top.title,
-          host: run[0].host,
-          // Containers chain by tab TREE (2026-07-19; was tabId); a merged
-          // visit keeps an identity only if unambiguous across members —
-          // notably a cross-tab LOW merge within one tree stays
-          // chain-eligible now (the feed pattern's glue used to strip it).
-          tabId: run.every((m) => m.tabId === run[0].tabId) ? run[0].tabId : undefined,
-          treeId: run.every((m) => m.treeId === run[0].treeId) ? run[0].treeId : undefined,
-          // The LAST member's exit is the visit's exit — container guard 1
-          // reads it to recognize departure-boundaries (spec §6).
-          endReason: run[run.length - 1].endReason,
-          startTime: run[0].startTime,
-          endTime: run[run.length - 1].endTime,
-          durMs, // sum of member durations (attention-honest width)
-          heartbeats,
-          audibleMs,
-          activity,
-          // OR of members: the merged score must keep the scroll premium a
-          // member earned (the gate would otherwise silently drop it).
-          scrollable: run.some((m) => m.scrollable),
-          // The FIRST member is the one that resumed after any preceding
-          // gap — its gap-audio testimony is the visit's (spec §6).
-          ...(run[0].audibleSinceTs != null ? { audibleSinceTs: run[0].audibleSinceTs } : {}),
-          members: run,
-        };
-        // Merged totals + the traversal term: every join — machinery
-        // navigation or absence-bridge return — is a committed page view
-        // the per-signal totals can't see (spec §6 Score v1, 2026-07-24).
-        merged.score = scoreSession(merged) + W_NAV * (run.length - 1);
-        merged.band = bandFor(merged.score);
-        out.push(merged);
-      }
-      run = [];
-    };
-    for (let i = 0; i < events.length; i++) {
-      const e = events[i];
-      const prev = run[run.length - 1];
-      const lowMerge =
-        e.band === "low" &&
-        prev &&
-        prev.band === "low" &&
-        prev.host === e.host &&
-        e.startTime - prev.endTime < VISIT_GAP_MS;
-      const machineryIn =
-        prev &&
-        prev.host === e.host &&
-        prev.tabId != null &&
-        prev.tabId === e.tabId &&
-        MACHINERY_BOUNDARY.has(prev.endReason) &&
-        e.startTime - prev.endTime < CONTINUATION_GAP_MS;
-      // Same-tab HIGH pass-through (2026-08-06; incoming edge fixed
-      // 2026-08-07): a HIGH fragment joined to its same-tab same-host
-      // neighbor(s) by machinery (spa_navigation/navigated) never left the
-      // tab — the boundary is page turnover, not departure, so it's exactly
-      // the continuation join's territory (spec §6). Guard 1 says a HIGH
-      // "owns its story against foreign frames", not against its own tab's
-      // continuation run: the neighbor is already the same host by
-      // construction. Either edge being machinery is enough, but the two
-      // edges need different handling because `run` can already hold an
-      // unrelated leftover event (often on a different tab/host) by the
-      // time we reach here:
-      //   - INCOMING edge (prev navigated/spa_navigated into this HIGH):
-      //     prev is the run's own tail, already correctly placed — the HIGH
-      //     simply joins as the run's next member (`continuation`, no
-      //     flush). A HIGH reached by machinery but ending in tab_hidden
-      //     (read closely, then switched tabs) used to split from its
-      //     predecessor here; it no longer does.
-      //   - OUTGOING edge only (this HIGH opens a fresh tab, or its
-      //     predecessor isn't a same-tab/host match, then it spa_navigates
-      //     onward): `run` may hold garbage, so the HIGH must FLUSH first
-      //     and then lead a fresh run (`highLeadsRun`) rather than join
-      //     blind. The 7:25/7:41 YouTube specimen: a HIGH video opened a
-      //     fresh tab (no incoming edge) and spa_navigated into a shorts
-      //     binge — outgoing edge alone lets it lead the run instead of
-      //     splitting it.
-      // A HIGH with no machinery edge at all still stands alone.
-      const next = events[i + 1];
-      const machineryOut =
-        next &&
-        next.host === e.host &&
-        next.tabId != null &&
-        next.tabId === e.tabId &&
-        MACHINERY_BOUNDARY.has(e.endReason) &&
-        next.startTime - e.endTime < CONTINUATION_GAP_MS;
-      // NOTE: highLeadsRun gates on !machineryIn, not !prev — run[] almost
-      // always holds SOME leftover event (often on an unrelated tab/host)
-      // by the time we reach here, so !prev was true so rarely it never
-      // fired on real data.
-      const highLeadsRun = e.band === "high" && !machineryIn && machineryOut;
-      // A HIGH with an incoming machinery edge joins on that edge alone —
-      // machineryIn already implies "same tab, same host, page turnover, no
-      // departure", so no further test is needed even when band === "high".
-      const continuation = machineryIn;
-      const successionIn =
-        prev &&
-        prev.host === e.host &&
-        prev.treeId != null &&
-        prev.treeId === e.treeId &&
-        prev.endReason === "tab_closed" &&
-        e.startTime - prev.endTime < CONTINUATION_GAP_MS;
-      // Same-tree HIGH pass-through (2026-08-07; mirrors the 2026-08-06
-      // machinery-join fix): succession is cross-tab machinery, same
-      // category as the machinery join's page-turnover exception — closing
-      // a finished tab to land on the next queued same-host tab is a
-      // "binge" pattern regardless of which fragment happens to be HIGH.
-      // Same incoming/outgoing split as machineryIn/machineryOut, and for
-      // the same reason (`run` may hold an unrelated leftover fragment):
-      //   - INCOMING edge (prev was tab_closed, e lands on the queued
-      //     tab): prev is already the run's tail — e joins directly via
-      //     successionIn, HIGH or not.
-      //   - OUTGOING edge only (e itself is HIGH, e's OWN tab is about to
-      //     tab_close, and the successor hasn't arrived yet to test): e
-      //     must flush and lead a fresh run rather than join blind.
-      const successionOut =
-        next &&
-        next.host === e.host &&
-        next.treeId != null &&
-        next.treeId === e.treeId &&
-        e.endReason === "tab_closed" &&
-        next.startTime - e.endTime < CONTINUATION_GAP_MS;
-      const highLeadsSuccessionRun = e.band === "high" && !successionIn && successionOut;
-      if (lowMerge || continuation || successionIn) {
-        run.push(e);
-      } else if (e.band !== "high" || highLeadsRun || highLeadsSuccessionRun) {
-        flush();
-        run.push(e);
-      } else {
-        flush();
-        out.push(e);
-      }
-    }
-    flush();
-    return out;
-  }
-
-  // Container events (spec §6): a tab the user keeps RETURNING to is a
-  // journey context — returning is the strongest intent signal we have.
-  // Same-TREE fragments chain (2026-07-19; was same-tabId — treeId is the
-  // opener-resolved root, a tab tree being "one tab and its spawn") when
-  // the excursion returns within
-  // VISIT_GAP_MS, or within AUDIO_BOOKEND_GAP_MS on gap-audio testimony
-  // (the tab stayed audible through the gap — 2026-07-24, see the bridge
-  // test below). A chain whose SUMMED score reaches MEDIUM (lowered
-  // from HIGH, 2026-07-18 — containers map the journey's shape, tier maps
-  // importance) becomes a container: fragments merge into the anchor
-  // (width = wall-clock span), foreign events inside the span become
-  // contained children. Guards so the big-email case can never trigger
-  // this: foreign interruptions are REQUIRED (≥1 child), and a HIGH event
-  // never joins a FOREIGN-host chain — and no chain whose span would cover
-  // a HIGH non-member survives qualification (tree-blind, 2026-07-24).
-  // Since 2026-07-19 a HIGH MAY seed or join its own
-  // host's chain in its own tab: excluding the anchor's HIGHs decapitated
-  // the true anchor in territory contests (the bsky/gemini ping-pong —
-  // the rump bsky chain summed 455 against gemini's 924 while the bsky
-  // thread's two HIGHs held 2315 inadmissible points, so the tool framed
-  // the work; replay evidence in plans). Sub-HIGH chains additionally
-  // require ANCHOR DOMINANCE (anchor sum > children sum; spawn-edge
-  // discount 2026-07-25 — see the guard below) — a weak anchor
-  // framing stronger children is a launcher, and the children are the
-  // story (validated 2026-07-18: dominance rejected all five launcher
-  // patterns in a week's replay, e.g. interleaved shop/pay ping-pong
-  // where two sites each tried to containerize the other). The HIGH path
-  // keeps its original guards; dominance is deliberately not applied there.
-  function detectContainers(events, quiet, chainGapMs = VISIT_GAP_MS) {
-    // Chains key on the (tree, host) PAIR (2026-07-19): a thread is a
-    // same-host chain in one tab tree, so each host runs its own chain per
-    // tree — a spawned foreign-host read neither joins nor breaks its
-    // parent's chain (it becomes a child by falling inside the span), and
-    // two hosts ping-ponging inside one tree each keep their own thread.
-    // The pair key also makes relaxed guard 1 structural: a HIGH can only
-    // ever extend its own host's thread; any HIGH non-member a chain's
-    // span would cover is handled by the tree-blind covered-HIGH
-    // rejection below (2026-07-24).
-    // chainGapMs (2026-08-02): the bridging gap is a parameter, not always
-    // VISIT_GAP_MS — assembleThreads calls this fn a second time at
-    // CONTAINER_CHAIN_GAP_MS to chain already-assembled containers/visits
-    // (adjacent-container chaining, below).
-    const open = new Map(); // treeId|host -> fragments of the open chain
-    const chains = [];
-    const close = (frags) => {
-      if (frags.length >= 2) chains.push(frags);
-    };
-    for (const e of events) {
-      if (e.treeId == null) continue;
-      const key = e.treeId + "|" + e.host;
-      const frags = open.get(key);
-      if (frags) {
-        const last = frags[frags.length - 1];
-        const gap = e.startTime - last.endTime;
-        // Gap-audio testimony (spec §6, 2026-07-24): a long gap bridges
-        // only when the resuming fragment's unbroken audible stretch began
-        // BEFORE the previous fragment ended — the tab demonstrably kept
-        // playing the whole time the user was away (a meeting talks
-        // through its whiteboard gap; a paused video cannot testify).
-        // Replaces the audible-dominated bookend proxy, which the fused
-        // YouTube binge defeated (plans). Old sessions lack the stamp and
-        // never long-bridge — fails closed.
-        // Earned-HIGH atomicity in pass two (spec §6, 2026-08-07): an
-        // already-assembled container that earned HIGH from one
-        // individually-HIGH member (a real, concentrated moment — not
-        // summed via revisits) is a resolved, standalone event. Pass two
-        // exists to credit returning to UNFINISHED business (the LinkedIn
-        // out-and-back pattern); bridging two resolved events doesn't
-        // complete a story, it erases the boundary between two stories
-        // (two same-tree back-to-back Meet calls specimen). Applies to
-        // EITHER side, not just when both are earned-HIGH — the same
-        // dilution happens if a lesser neighbor absorbs an earned-HIGH one.
-        // Pass-two only: raw fragments in pass one haven't been
-        // individually qualified as containers yet, so hasEarnedHigh isn't
-        // the right test there (existing raw-fragment Atomicity covers it).
-        const earnedHighAtomic =
-          chainGapMs === CONTAINER_CHAIN_GAP_MS &&
-          (hasEarnedHigh(last) || hasEarnedHigh(e));
-        const bridged =
-          !earnedHighAtomic &&
-          (gap < chainGapMs ||
-            (gap < AUDIO_BOOKEND_GAP_MS &&
-              e.audibleSinceTs != null &&
-              e.audibleSinceTs <= last.endTime));
-        if (bridged) {
-          frags.push(e);
-          continue;
-        }
-        close(frags);
-        open.delete(key);
-      }
-      open.set(key, [e]);
-    }
-    for (const frags of open.values()) close(frags);
-
-    // Summed fragment scores + the traversal term for returns (spec §6
-    // Score v1, 2026-07-24): fragment scores already carry their internal
-    // join bonuses, so the chain adds only its own returns. Flows into
-    // qualification (sum ≥ MEDIUM) and anchor dominance — returning
-    // strengthens the anchor's claim, which is the point.
-    const chainScore = (frags) =>
-      frags.reduce((t, f) => t + f.score, 0) + W_NAV * (frags.length - 1);
-    const queue = chains
-      .map((frags) => ({ frags, score: chainScore(frags) }))
-      .filter((c) => c.score >= MED_SCORE)
-      .sort((a, b) => b.score - a.score);
-
-    const containers = [];
-    const absorbed = new Set();
-    while (queue.length) {
-      const c = queue.shift();
-      const from = c.frags[0].startTime;
-      const to = c.frags[c.frags.length - 1].endTime;
-      // Overlap contest (trim-and-retest, 2026-07-19): the higher sum wins
-      // the contested span, but the loser is trimmed, not discarded — a
-      // handoff between two interleaved threads must not shatter the
-      // loser's uncontested run (the 07-18 specimen: bsky's 13-minute
-      // chain lost wholesale over a 4-minute seam). Fragments overlapping
-      // an accepted container drop out (span-covered ones become its
-      // children); the rest re-enter the contest as runs, split wherever
-      // an accepted container sits between consecutive fragments,
-      // re-summed and re-inserted in score order. Every trimmed piece is
-      // strictly smaller than its chain, so the worklist terminates.
-      if (containers.some((k) => from < k.endTime && to > k.startTime)) {
-        const kept = c.frags.filter(
-          (f) => !containers.some((k) => f.startTime < k.endTime && f.endTime > k.startTime)
-        );
-        const runs = [];
-        let run = [];
-        for (const f of kept) {
-          const prev = run[run.length - 1];
-          if (
-            prev &&
-            containers.some((k) => k.startTime < f.startTime && k.endTime > prev.endTime)
-          ) {
-            runs.push(run);
-            run = [];
-          }
-          run.push(f);
-        }
-        if (run.length) runs.push(run);
-        for (const r of runs) {
-          if (r.length < 2) continue;
-          const score = chainScore(r);
-          if (score < MED_SCORE) continue;
-          const i = queue.findIndex((q) => q.score < score);
-          queue.splice(i < 0 ? queue.length : i, 0, { frags: r, score });
-        }
-        continue;
-      }
-      const fragSet = new Set(c.frags);
-      const children = events.filter(
-        (e) => !fragSet.has(e) && e.startTime >= from && e.endTime <= to
-      );
-      // Guard 1 (spec §6, revised 2026-07-16): interruptions are required,
-      // but a departure-boundary counts — a non-final fragment that ended
-      // tab_hidden means the user left and RETURNED, even when the
-      // destination is invisible by design (another app, a browser-internal
-      // page — both finalize as tab_hidden and render as gaps, not events).
-      // spa_navigation/navigated boundaries never count: attention stayed,
-      // the page turned over — continuous same-tab reading can't
-      // self-containerize.
-      const departures = c.frags.filter(
-        (f, i) => i < c.frags.length - 1 && f.endReason === "tab_hidden"
-      ).length;
-      if (!children.length && !departures) continue; // no interruptions at all
-      // Covered-HIGH guard, tree-blind (spec §6 atomicity, 2026-07-24):
-      // containment is a demotion and must be earned by evidence, never
-      // inferred from time-overlap — ANY individually-HIGH non-member
-      // inside the span rejects the chain. Members are exempt by
-      // construction: a HIGH in its own host's chain is a fragment, not a
-      // child, so a thread can never break its own container.
-      if (children.some((e) => e.band === "high")) continue;
-      // Anchor dominance (sub-HIGH only): the anchor must outscore its
-      // children, or it's a launcher and the children are the story.
-      // Spawn-edge discount (spec §6, 2026-07-25): a child whose tab's
-      // stored opener path reaches a member tab (≥1 edge — the anchor's
-      // own tab never counts, so same-tab redirect interleaves keep full
-      // weight) is the anchor's own dispatch and leaves the denominator;
-      // the anchor must still INDIVIDUALLY outscore every discounted
-      // spawn — a chain never frames a single event bigger than itself.
-      if (c.score < HIGH_SCORE) {
-        const memberTabs = new Set(
-          c.frags.flatMap((f) => (f.members ? f.members.map((m) => m.tabId) : [f.tabId]))
-        );
-        const spawned = (e) =>
-          (e.members ? e.members.map((m) => m.tabId) : [e.tabId]).every((t) => {
-            if (t == null || memberTabs.has(t)) return false;
-            const seen = new Set();
-            while (openerEdges.has(t) && !seen.has(t)) {
-              seen.add(t);
-              t = openerEdges.get(t);
-              if (memberTabs.has(t)) return true;
-            }
-            return false;
-          });
-        let denom = 0;
-        let spawnTooBig = false;
-        for (const e of children) {
-          if (spawned(e)) spawnTooBig ||= e.score >= c.score;
-          else denom += e.score;
-        }
-        if (spawnTooBig || c.score <= denom) continue;
-      }
-      const activity = {};
-      let heartbeats = 0;
-      let audibleMs = 0;
-      for (const f of c.frags) {
-        heartbeats += f.heartbeats || 0;
-        audibleMs += f.audibleMs || 0;
-        for (const [k, v] of Object.entries(f.activity || {})) {
-          if (v) activity[k] = (activity[k] || 0) + v;
-        }
-      }
-      const top = c.frags.reduce((a, b) => (b.score > a.score ? b : a));
-      containers.push({
-        id: "k" + c.frags[0].id,
-        url: top.url, // click target: the anchor's top-scoring fragment
-        favIconUrl: top.favIconUrl, // same member as the click target (spec §6, 2026-08-07)
-        // Snapshot candidates in score order (spec §6). A fragment can
-        // itself be a merged visit whose synthetic "v…" id has no snapshot —
-        // flatten through ITS snapIds to the underlying raw sessions.
-        snapIds: [...c.frags]
-          .sort((a, b) => b.score - a.score)
-          .flatMap((f) => f.snapIds || [f.id]),
-        title: top.title,
-        host: c.frags[0].host,
-        tabId: c.frags[0].tabId,
-        // treeId (2026-08-02): needed so a container can itself become a
-        // fragment on assembleThreads' second, looser chaining pass
-        // (adjacent-container chaining, below) — without it a container
-        // silently can't ever be chained again.
-        treeId: c.frags[0].treeId,
-        startTime: from,
-        endTime: to,
-        durMs: to - from, // SPAN — the width-rule exception (spec §6)
-        heartbeats,
-        audibleMs,
-        activity,
-        scrollable: c.frags.some((f) => f.scrollable),
-        score: c.score, // summed fragment scores + returns traversal term: add up, then judge
-        band: bandFor(c.score),
-        // The LAST fragment's exit is the container's exit (2026-08-02,
-        // same principle as mergeVisits): needed so a container can
-        // testify as a departure boundary if it becomes a non-final
-        // fragment on the second, adjacent-container chaining pass.
-        endReason: c.frags[c.frags.length - 1].endReason,
-        members: c.frags,
-        children,
-      });
-      for (const f of c.frags) absorbed.add(f);
-      for (const ch of children) absorbed.add(ch);
-      if (!quiet)
-        log(
-          `container: ${c.frags[0].host} ${fmtClock(from)}–${fmtClock(to)} · ` +
-            `${c.frags.length} visits + ${children.length} excursions · score ${Math.round(c.score)}`
-        );
-    }
-    if (!containers.length) return events;
-    const out = events.filter((e) => !absorbed.has(e));
-    out.push(...containers);
-    out.sort((a, b) => a.startTime - b.startTime);
-    return out;
-  }
-
-  // Thread assembly (spec §6 aggregation, restructured 2026-07-18): the
-  // display atom is the THREAD — merge across machinery boundaries, then
-  // frame departures as containers. One name for the rulebook's central
-  // operation; every consumer (ribbon, week strip, color anchoring) goes
-  // through here.
-  function assembleThreads(events, quiet) {
-    // Adjacent-container chaining (spec §6, 2026-08-02): the first pass
-    // chains raw fragments at VISIT_GAP_MS; a second pass re-runs the exact
-    // same chain-building + qualification on ITS OWN output (containers and
-    // leftover merged visits alike), at the looser CONTAINER_CHAIN_GAP_MS —
-    // an already-assembled same-host container/visit is a coarser claim
-    // than a raw fragment, so it earns a longer bridge. Idempotent when
-    // nothing chains (detectContainers returns its input unchanged).
-    return detectContainers(detectContainers(mergeVisits(events), quiet), quiet, CONTAINER_CHAIN_GAP_MS);
-  }
-
-  // Threads for every stored day (admission-filtered, scored, assembled;
-  // quiet — the viewed day's loud assembly happens in render). Feeds the
-  // week strip and color anchoring so both judge the same objects the
-  // ribbon draws.
-  function threadsByDay(sessions) {
-    const rootOf = treeRootsOf(sessions);
-    const byDay = new Map();
-    for (const s of sessions) {
-      if (!s.url || isTransit(s)) continue;
-      const score = scoreSession(s);
-      const e = {
-        ...s,
-        host: hostOf(s),
-        score,
-        band: bandFor(score),
-        durMs: s.endTime - s.startTime,
-        treeId: s.tabId != null ? rootOf(s.tabId) : undefined,
-      };
-      const day = dayStartOf(e.endTime);
-      let arr = byDay.get(day);
-      if (!arr) byDay.set(day, (arr = []));
-      arr.push(e);
-    }
-    const out = new Map();
-    for (const day of [...byDay.keys()].sort((a, b) => a - b)) {
-      const events = byDay.get(day).sort((a, b) => a.startTime - b.startTime);
-      out.set(day, assembleThreads(events, true));
-    }
-    return out;
-  }
 
   // True if [from, to) fully contains at least one recorded OS-lock interval
   // (spec §3/§6, 2026-08-08) — confirmed departure, not a wall-clock guess.
@@ -1315,14 +606,13 @@
   // independent rotateY around its OWN left edge is what makes this read
   // as physical overlap rather than misaligned spacing — CARD_SWIVEL_DEG).
   function cardLayout(events) {
-    // Running cursor, not i * CARD_STEP: LOW cards advance by CARD_STEP_LOW
-    // instead of CARD_STEP (Stage 4 compaction), so consecutive cards'
-    // spacing now depends on the PRECEDING card's own band, not just index.
+    // Uniform CARD_STEP pitch since Stage 5 (2026-08-15) — see that
+    // constant's own comment for why the old per-band branch was retired.
     let x = 0;
     const segs = events.map((e, i) => {
       const h = CARD_TIER_H[e.band];
       const seg = { e, key: e.id, band: e.band, w: CARD_TIER_W[e.band], h, x };
-      x += e.band === "low" ? CARD_STEP_LOW : CARD_STEP;
+      x += CARD_STEP;
       return seg;
     });
     const last = segs[segs.length - 1];
@@ -1407,154 +697,6 @@
       }
     }
     return runs.map((r) => ({ ...r, center: (r.start + r.end) / 2 }));
-  }
-
-  // Label = the site's own name, one per LABEL KEY per render (spec §6,
-  // 2026-07-18; key = host, except label-split hosts — see labelKeyOf):
-  // the label names the site's identity, so it derives from ALL admitted
-  // titles across the stored week — never per-run (two runs of one hue
-  // answering to two names broke self-legending on NotebookLM).
-  // The site name is the INVARIANT segment: split each title on
-  // separators, candidates = first + last segments, winner = the
-  // candidate present in the most titles (majority of separator-bearing
-  // titles required). Ties prefer the FIRST-position candidate — the
-  // "App - page" house style (Voice, Meet) is invariant-first, while the
-  // classic "page - Site" shape never ties because leading segments vary.
-  // A lone separator-bearing title keeps the old trailing rule (no
-  // invariance evidence). Hostname is the fallback — and identity
-  // (color/grouping) stays hostname-keyed regardless.
-  // Hostname match wins outright (spec §6, 2026-07-19; widened 2026-07-28):
-  // a segment that IS the domain name — exact equality after normalization
-  // against a hostname label OR the full hostname, never containment
-  // ("googledocs" must not match "docs") — is the site declaring its own
-  // name, corroborated by the URL, so it skips the count contest and the
-  // majority guard. Recurrence required (≥2 titles, waived for a lone
-  // title) so a one-off doc literally named "Docs" can't claim
-  // docs.google.com. Born of WorkFlowy's invariant "Organize your brain. -
-  // WorkFlowy": both segments tied every week and the first-position
-  // tie-break crowned the tagline.
-  //
-  // The two rules are separate passes over one loop (2026-07-28): the
-  // hostname match reads every segment of every title (separator-free
-  // titles included — they are one-segment titles), while invariance keeps
-  // its first/last candidates over separator-bearing titles only. That
-  // split subsumed the 2026-07-25 middles carve-out and fixed rutracker,
-  // where ten "RuTracker.org" titles were filtered out before the match
-  // could see them and two "Smart girl" torrent listings won by majority.
-  function siteNameOf(titles, host) {
-    const SEP = /\s+[-–—|·/]\s+/;
-    const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
-    // Hostname labels AND the full hostname (spec §6, 2026-07-28): a title
-    // may carry the TLD ("RuTracker.org", "Amazon.com", "social.coop"),
-    // where label-only matching missed or truncated the name.
-    const labels = new Set(host.split(".").slice(0, -1).map(norm).filter(Boolean));
-    labels.add(norm(host));
-    const declared = new Map(); // exact spelling -> n  (hostname match, equality)
-    const contained = new Map(); // exact spelling -> n  (hostname match, word-boundary)
-    const counts = new Map(); // first/last -> { n, first }  (invariance)
-    let parted = 0; // titles with a separator — invariance evidence
-    let lastTail = null;
-    for (const t of titles) {
-      const segs = (t || "").split(SEP).map((s) => s.trim()).filter(Boolean);
-      if (!segs.length) continue;
-      // Hostname match sees EVERY segment of EVERY title — a separator-free
-      // title is a one-segment title, not an excluded one. Subsumes the
-      // 2026-07-25 middles carve-out (all positions participate now).
-      for (const s of new Set(segs)) {
-        if (s.length > 30) continue;
-        if (labels.has(norm(s))) {
-          declared.set(s, (declared.get(s) || 0) + 1);
-          continue;
-        }
-        // Word-boundary containment fallback (2026-08-02): the brand is
-        // embedded in the segment ("Car Rentals from Avis"), not the whole
-        // segment. Weaker than equality, so it's a separate tally consulted
-        // only when equality finds nothing.
-        const words = s.split(/[^a-zA-Z0-9]+/).filter(Boolean);
-        for (const w of words) {
-          if (labels.has(norm(w))) contained.set(w, (contained.get(w) || 0) + 1);
-        }
-      }
-      // Invariance needs an App/page structure, so it alone filters to
-      // separator-bearing titles and to first/last candidates, where
-      // recurring middle noise can never win on popularity.
-      if (segs.length < 2) continue;
-      parted++;
-      lastTail = segs[segs.length - 1];
-      const cands = new Map(); // per-title dedupe: count once per title
-      if (segs[0].length <= 30) cands.set(segs[0], true);
-      if (segs[segs.length - 1].length <= 30 && !cands.has(segs[segs.length - 1]))
-        cands.set(segs[segs.length - 1], false);
-      for (const [name, isFirst] of cands) {
-        const c = counts.get(name) || { n: 0, first: false };
-        c.n++;
-        c.first = c.first || isFirst;
-        counts.set(name, c);
-      }
-    }
-    // The site declaring its own name, corroborated by the URL: most
-    // frequent spelling, returned verbatim (shortening would invent a name).
-    let match = null;
-    for (const [name, n] of declared) {
-      if (n < 2 && titles.length > 1) continue;
-      if (!match || n > match.n) match = { name, n };
-    }
-    if (match) return match.name;
-    // Weaker fallback: the brand embedded mid-segment (2026-08-02).
-    let containMatch = null;
-    for (const [name, n] of contained) {
-      if (n < 2 && titles.length > 1) continue;
-      if (!containMatch || n > containMatch.n) containMatch = { name, n };
-    }
-    if (containMatch) return containMatch.name;
-    if (!parted) return null;
-    if (parted === 1) return lastTail && lastTail.length <= 24 ? lastTail : null;
-    let best = null;
-    for (const [name, c] of counts) {
-      if (!best || c.n > best.c.n || (c.n === best.c.n && c.first && !best.c.first)) {
-        best = { name, c };
-      }
-    }
-    return best && best.c.n * 2 >= parted ? best.name : null;
-  }
-
-  // google.com label split (spec §6, 2026-07-25): the one recorded
-  // multi-app host — Search and Maps share the hostname, namespaced by
-  // first path segment. For LABELS ONLY, the grouping key appends that
-  // segment (google.com/maps, google.com/search) and the invariance
-  // machinery names each group from its own titles. Identity — color,
-  // merging, chains — stays hostname-keyed. Extended per specimen, never
-  // speculatively; the rejected general mechanism is in plans.
-  const LABEL_SPLIT_HOSTS = new Set(["google.com"]);
-  function labelKeyOf(host, url) {
-    if (!LABEL_SPLIT_HOSTS.has(host)) return host;
-    try {
-      const seg = new URL(url).pathname.split("/")[1];
-      return seg ? host + "/" + seg : host;
-    } catch {
-      return host;
-    }
-  }
-
-  // Names for every label key with admitted sessions this week. Recomputed
-  // per render (cheap); merged-visit member titles are covered because this
-  // walks RAW sessions, pre-assembly.
-  function computeHostNames(sessions) {
-    const titlesByKey = new Map();
-    for (const s of sessions) {
-      if (!s.url || isTransit(s) || !s.title) continue;
-      const host = hostOf(s);
-      const key = labelKeyOf(host, s.url);
-      let g = titlesByKey.get(key);
-      if (!g) titlesByKey.set(key, (g = { host, titles: [] }));
-      g.titles.push(s.title);
-    }
-    const names = new Map();
-    for (const [key, g] of titlesByKey) {
-      const name = siteNameOf(g.titles, g.host); // hostname matching stays host-level
-      if (name) names.set(key, name);
-    }
-    return names;
   }
 
   // Labels are importance-gated (spec §6, 2026-08-08 revival): only runs
@@ -1732,6 +874,13 @@
         e.key === "ArrowLeft"
           ? Math.max(oldestDayStart(), prevDayStart(viewDayStart))
           : Math.min(today, nextDayStart(viewDayStart));
+      // preventDefault (fork-only addition, not something to port back
+      // upstream): in a Chrome extension context an unhandled keydown is
+      // silently absorbed by the browser; hosted in a native
+      // WKWebView/NSPanel, an un-preventDefault'd key event continues up
+      // the real AppKit responder chain and triggers the system beep
+      // (NSBeep) since nothing claims it as a valid command.
+      e.preventDefault();
       if (day !== viewDayStart) {
         viewDayStart = day;
         collapseAllFences();
@@ -1997,8 +1146,90 @@
   cardHoverText.hidden = true;
   document.getElementById("ribbon").appendChild(cardHoverText);
 
+  // Which card's key the currently-visible cardHoverText belongs to, if
+  // any (2026-08-15, Stage 5 label-tracking follow-up) — set whenever the
+  // pointerover branch below positions it for a deck card. Read by
+  // applyCardTransform so the label's OWN left offset can be kept in sync
+  // with that same card's live gap-effect translateX every frame the card
+  // moves, not just recomputed once at pointerover time (which only reads
+  // the card's REST left — see that branch's own comment for why a static
+  // read broke once cards started actually traveling).
+  let cardHoverTextKey = null;
+
+  // Label-center, no transition (2026-08-15, Scott: riding pixel-for-pixel
+  // with the fast-traveling card — the ORIGINAL Stage 5 label design — made
+  // the label "nearly impossible to read." First replacement eased the
+  // label's handoff move too — ALSO reverted same day, Scott's next
+  // feel-test: at real sweep speed the ease itself was "fighting what's
+  // happening... trying to do too much in too little time," flickery
+  // rather than smooth. Current, simplest version: the label sits at the
+  // GAP's stable center (a card's own rest-left — see updateLabelGapCenter)
+  // instead of the card's live gapOffsetPx, and moves ONLY when gapKey
+  // itself changes at a handoff — a hard snap then, same as the card's own
+  // handoff, no separate animated value at all.
+  let labelGapCenterPx = 0;
+  let labelGapCenterTargetKey = null; // which gap's center labelGapCenterPx currently reflects; null = inactive (label positioned some other way, e.g. plain pointerover)
+
+  // Re-targets the label's stable center for the CURRENT gap — a plain
+  // snap, no easing (see this block's comment above for why easing was
+  // tried and reverted). seg is lastCardSegs' entry for gapKey (its rest x
+  // IS the center — see gapOffsetPx's lerp range, symmetric around 0 added
+  // to restLeft). Called every updateCardGap, but only actually writes
+  // anything when gapKey changed since the last call — repeated calls with
+  // the same gapKey are no-ops.
+  function updateLabelGapCenter(seg) {
+    if (!seg) return;
+    if (labelGapCenterTargetKey === seg.key) return; // already at this gap's center
+    labelGapCenterTargetKey = seg.key;
+    labelGapCenterPx = seg.x;
+  }
+
   function hideCardHoverText() {
     cardHoverText.hidden = true;
+    cardHoverTextKey = null;
+    // Label center also goes inactive (2026-08-15 follow-up) — the next
+    // gap opened after this must set its center fresh, not read as already
+    // matching a stale target key left over from before the hide.
+    labelGapCenterTargetKey = null;
+  }
+
+  // Shared fill (2026-08-15 — pulled out of the pointerover handler below
+  // so updateCardGap can use it too; both need identical three-line
+  // content). d is a card's _tipData (siteName / meta / pages).
+  function fillCardHoverText(d) {
+    cardHoverText.textContent = "";
+    const line = (cls, text) => {
+      const div = document.createElement("div");
+      div.className = cls;
+      div.textContent = text;
+      cardHoverText.appendChild(div);
+    };
+    line("cht-title", d.siteName);
+    line("cht-meta", d.meta);
+    if (d.pages.length) line("cht-page", d.pages[0].title);
+  }
+
+  // Shows cardHoverText for a specific deck card, positioned at its
+  // CURRENT authoritative X — the single entry point updateCardGap uses to
+  // make gapKey authoritative for the label (2026-08-15, Scott's catch: the
+  // old pointerover-only path showed whatever DOM element the raw cursor
+  // happened to be over, which is the STATIC neighbor once a card is
+  // mid-travel, not the traveling card itself — see
+  // decisions/timeline_design.md and this file's Stage 5 section for the
+  // full bug). leftPx defaults to the card's own rest-left for non-gap
+  // (pointerover) callers; the gap caller passes the eased
+  // labelGapCenterPx instead (2026-08-15 follow-up — see that variable's
+  // comment for why this is no longer offsetPx/gapOffsetPx-based).
+  function showCardHoverTextFor(el, key, leftPx) {
+    if (!el || !el._tipData) return;
+    fillCardHoverText(el._tipData);
+    cardHoverTextKey = key;
+    const restLeft = parseFloat(el.dataset.deckLeft) || 0;
+    const top = parseFloat(el.style.top) || 0;
+    const height = parseFloat(el.style.height) || 0;
+    cardHoverText.style.left = (leftPx != null ? leftPx : restLeft) + "px";
+    cardHoverText.style.top = top + height + LABEL_GAP + "px";
+    cardHoverText.hidden = false;
   }
 
   {
@@ -2006,7 +1237,17 @@
     ribbonEl.addEventListener("pointerover", (ev) => {
       hideTip();
       hideQuickLabel();
-      hideCardHoverText();
+      // Skipped while a gap is active (2026-08-15, label-flicker fix):
+      // raw pointerover fires on whatever DOM element the cursor is
+      // LITERALLY over, which is a stale/static card's real hit-box once
+      // the traveling card has painted itself elsewhere via transform —
+      // same DOM-hit-testing mismatch already called out below and in the
+      // click-redirect handler. Hiding cardHoverText here blanked and
+      // re-snapped the gap's label once or twice per sweep as the cursor
+      // crossed each real card boundary underneath, which was the flicker.
+      // updateCardGap (pointermove) is the sole authority for this label
+      // whenever a gap is active, so this handler must leave it alone.
+      if (gapKey == null) hideCardHoverText();
       const el = ev.target.closest("[data-tip]");
       if (!el) return;
       const isCard = el.classList.contains("card");
@@ -2030,26 +1271,16 @@
       // cards keep this text as before; only isCard still needs its own
       // early return (skipping straight past it here) so a hovered card
       // never falls through into the delayed #tip tooltip path below.
-      const fillCardHoverText = (d) => {
-        cardHoverText.textContent = "";
-        const line = (cls, text) => {
-          const div = document.createElement("div");
-          div.className = cls;
-          div.textContent = text;
-          cardHoverText.appendChild(div);
-        };
-        line("cht-title", d.siteName);
-        line("cht-meta", d.meta);
-        if (d.pages.length) line("cht-page", d.pages[0].title);
-      };
-      if (isCard && el._tipData && el !== cardEls.get(cardExpandedKey)) {
-        fillCardHoverText(el._tipData);
-        const left = parseFloat(el.style.left) || 0;
-        const top = parseFloat(el.style.top) || 0;
-        const height = parseFloat(el.style.height) || 0;
-        cardHoverText.style.left = left + "px";
-        cardHoverText.style.top = top + height + LABEL_GAP + "px";
-        cardHoverText.hidden = false;
+      //
+      // Suppressed entirely while a gap is active (2026-08-15, Scott's
+      // catch): raw pointerover fires on whatever DOM element the cursor
+      // is literally over, which is the STATIC neighbor once its own
+      // sibling has traveled on top of/away from it — updateCardGap is now
+      // the sole authority for the label whenever gapKey is set (it reruns
+      // every pointermove and calls showCardHoverTextFor for gapKey's own
+      // card), so this branch would only ever fight it, never help it.
+      if (isCard && gapKey == null && el._tipData && el !== cardEls.get(cardExpandedKey)) {
+        showCardHoverTextFor(el, el._e ? el._e.id : null, null);
       }
       // Child carousel thumbnails (2026-08-12): same below-item label as
       // deck cards, but positioned off the thumbnail's own offset WITHIN
@@ -2114,7 +1345,13 @@
     ribbonEl.addEventListener("pointerout", () => {
       hideTip();
       hideQuickLabel();
-      hideCardHoverText();
+      // Same guard as pointerover above, same reason: pointerout fires
+      // whenever the cursor's real screen position exits a child's actual
+      // (unpainted) hit-box — which happens repeatedly mid-sweep, since a
+      // traveling card's box never moves, only its paint does. This was
+      // the other half of the flicker: pointerover's hide was guarded but
+      // this twin wasn't, so the label still blanked on the matching exit.
+      if (gapKey == null) hideCardHoverText();
     });
     ribbonEl.addEventListener("pointerdown", () => {
       hideTip();
@@ -2247,7 +1484,7 @@
     // only; the label-rendering pass itself is gone.
     const hostNames = computeHostNames(sessions);
     renderWeekStrip(dayThreads);
-    const events = assembleThreads(parseSessions(sessions));
+    const events = assembleThreads(parseSessions(sessions, viewDayStart));
     lastAssembly = { sessions, dayThreads, hostNames, events };
     if (ribbonMode === "cards") paintCards(events, hostNames);
     else paint(events, hostNames);
@@ -2619,6 +1856,460 @@
   // corner count badge — no drop-down shelf (Stage 3). Click-to-open stays;
   // the floating tooltip is replaced by cardHoverText for cards.
   const cardEls = new Map();
+
+  // Hover-gap effect (Stage 5, 2026-08-15) — see CARD_GAP_MAX_PX's own
+  // comment for the design. lastCardSegs is cardLayout's most recent
+  // output (rest positions only — never mutated by the gap effect itself,
+  // which is why the traveling card's rest slot is always recoverable),
+  // refreshed each paintCards call so the gap math never reads stale
+  // layout after a repaint (day paging, live data refresh, tier changes).
+  let lastCardSegs = [];
+  // The expanded card's own lastCardSegs entry, held here while it's
+  // excluded from lastCardSegs (2026-08-15) — toggleCardExpand pulls it out
+  // on expand, splices it back on collapse, so the exclusion and its
+  // reversal both take effect the instant a click happens rather than
+  // waiting for the next paintCards repaint to catch up (that lag was the
+  // actual bug: live scanning right after a click still found the
+  // expanded card in a stale lastCardSegs and translateX'd it).
+  let fullCardSeg = null;
+  // Splices fullCardSeg (if set) back into lastCardSegs at its original
+  // chronological (rest-x) position, then clears fullCardSeg. Shared by
+  // both toggleCardExpand branches (collapse, and expand-while-swapping-
+  // directly-between-two-expanded-cards) — same restore, same reasoning.
+  function restoreFullCardSeg() {
+    if (!fullCardSeg) return;
+    const idx = lastCardSegs.findIndex((s) => s.x > fullCardSeg.x);
+    if (idx === -1) lastCardSegs.push(fullCardSeg);
+    else lastCardSegs.splice(idx, 0, fullCardSeg);
+    fullCardSeg = null;
+  }
+  // Which seg key currently owns the offset, and how much — module-level
+  // (not recomputed from scratch each frame) purely so applyCardTransform
+  // can distinguish "this card, clear its offset" from "every other card,
+  // leave untouched" without a full pass over cardEls every pointermove.
+  let gapKey = null;
+  let gapOffsetPx = 0;
+  // The two piles' own offsets — normally fixed at ±CARD_GAP_HALF_PX (per
+  // the "piles are fixed" model) whenever a gap is active, but relaxCardGap
+  // tweens them independently of gapOffsetPx on exit (all three shrink to 0
+  // together, but they're separate values, not one shared one — a pile
+  // never has a "live" value while hovering, only while relaxing). Both 0
+  // at rest/no-gap.
+  //
+  // Centering fix (2026-08-15): previously only the right pile moved (to
+  // CARD_GAP_MAX_PX) while the left pile stayed at identity — that anchored
+  // the visible gap's LEFT edge to the left pile's rest position, so the
+  // cursor (tracking the gap's midpoint by feel) always read as sitting on
+  // the gap's left side, not centered. Now both piles shift by half the
+  // total gap width, in opposite directions, so the gap opens evenly
+  // around wherever the cursor actually is.
+  let leftPileOffsetPx = 0;
+  let rightPileOffsetPx = 0;
+  let gapRafId = null; // in-flight exit-relax OR enter-ease tween, if any
+  // Entry ease (2026-08-15 follow-up): mirrors the exit relax below, but for
+  // OPENING a gap instead of closing one. gapEnterT0 is the timestamp the
+  // current entry-ease run started, or null when no entry-ease is in flight
+  // (steady state: pointermove writes gap*/pile offsets directly, no easing
+  // lag). Unlike the exit relax — which has no live cursor input and so
+  // tweens toward a fixed end value (0) — entry has to keep tracking a
+  // MOVING cursor, so this can't capture one start/end pair up front. Model:
+  // updateCardGap always computes the raw cursor-driven TARGET offsets first
+  // (unchanged math); while gapEnterT0 is set, the three displayed offsets
+  // (gapOffsetPx/leftPileOffsetPx/rightPileOffsetPx) ease toward whatever
+  // that target currently is, re-read fresh every tick — not toward a
+  // snapshot — so a still-moving cursor during entry doesn't fight the ease.
+  // Once t reaches 1 (GAP_ENTER_MS elapsed), gapEnterT0 clears and later
+  // calls go back to writing the target directly, same as before this
+  // feature existed.
+  let gapEnterT0 = null;
+  let lastCursorX = 0; // most recent #ribbon-relative cursor X; entry-ease's self-tick re-invokes updateCardGap with this when the pointer itself hasn't moved
+  // Whether the pointer is currently over #ribbon. Lets card-collapse decide
+  // whether to resume live gap tracking or ease the gap shut.
+  let ribbonHovered = false;
+  // Post-click dead zone: gapFreezeX is the cursor X at the moment the
+  // expanded card was clicked; gapDeadZoneActive is a one-way latch, true on
+  // every fresh expand, that flips permanently false once the cursor strays
+  // past CARD_GAP_HALF_PX from gapFreezeX. See updateCardGap for how it's
+  // used. Both meaningless when cardExpandedKey is null.
+  let gapDeadZoneActive = false;
+  let gapFreezeX = 0;
+
+  // Steady-state vs. entry-ease dispatch for the three cursor-driven
+  // offsets (2026-08-15, entry-ease follow-up). Called every updateCardGap
+  // with this call's freshly-computed targets. While gapEnterT0 is set,
+  // eases the painted values toward the targets over GAP_ENTER_MS,
+  // re-reading the target fresh each call (not a captured snapshot) so a
+  // still-moving cursor during entry doesn't fight the ease — once t
+  // reaches 1 the ease is done, gapEnterT0 clears, and later calls fall
+  // through to the direct-write branch, same as before entry-ease existed.
+  function applyGapOffsets(targetGap, targetLeft, targetRight) {
+    if (gapEnterT0 == null) {
+      gapOffsetPx = targetGap;
+      leftPileOffsetPx = targetLeft;
+      rightPileOffsetPx = targetRight;
+      return;
+    }
+    const t = Math.min(1, (performance.now() - gapEnterT0) / GAP_ENTER_MS);
+    gapOffsetPx = gapOffsetPx + (targetGap - gapOffsetPx) * t;
+    leftPileOffsetPx = leftPileOffsetPx + (targetLeft - leftPileOffsetPx) * t;
+    rightPileOffsetPx = rightPileOffsetPx + (targetRight - rightPileOffsetPx) * t;
+    if (t >= 1) {
+      gapEnterT0 = null;
+    } else {
+      // Keep ticking even if the cursor stops moving mid-entry — without a
+      // self-driven rAF loop here, the ease would stall at whatever t the
+      // last pointermove happened to land on, since nothing else calls
+      // updateCardGap on its own. gapRafId is shared with the exit-relax
+      // loop (mutually exclusive: entry only ever runs while the cursor is
+      // actively over #ribbon, exit only after it leaves).
+      if (gapRafId != null) cancelAnimationFrame(gapRafId);
+      const key = gapKey;
+      gapRafId = requestAnimationFrame(() => {
+        gapRafId = null;
+        if (gapKey === key) updateCardGap(lastCursorX);
+      });
+    }
+  }
+
+  // Applies ONE card's full transform: base swivel (rotateY, unchanged) is
+  // set separately in paintCards (it's on .card-face, not .card — see
+  // index.html's splitting-rationale comment); THIS writes .card's own
+  // transform — just the gap-effect translateX (the old translateY riffle
+  // lift is gone, see CARD_GAP_MAX_PX-adjacent history — it's redundant
+  // with the gap effect itself now).
+  //
+  // Three roles a card can have, each a different translateX (2026-08-15,
+  // rebuilt after two rounds of feel-testing, then widened again the same
+  // day to shift both piles for centering — see CARD_GAP_MAX_PX's comment
+  // for the full model this now implements):
+  //   - key === gapKey: the traveling card, translateX(gapOffsetPx) —
+  //     the ONLY continuously-animated value in the whole mechanism,
+  //     lerping between the two pile boundaries below as cursor moves.
+  //   - side === "right" (every card right of gapKey, the "right pile"):
+  //     translateX(CARD_GAP_HALF_PX) — a FIXED constant, not gapOffsetPx.
+  //     Never varies while gapKey stays the same; only steps when gapKey
+  //     itself changes (one card transferring piles at handoff).
+  //   - side === "left" (every card left of gapKey, the "left pile"):
+  //     translateX(-CARD_GAP_HALF_PX) — same fixed-constant treatment,
+  //     mirrored to the other side.
+  //   - side === null (no gap active): identity — translateX(0).
+  // Every card's transform is written explicitly every call this fires
+  // from (not left alone), so a card that changed piles doesn't visibly
+  // stick at its previous role's value.
+  function applyCardTransform(el, key, side) {
+    // gap-active (2026-08-15, handoff-disambiguation): border highlight on
+    // whichever card is currently key === gapKey. Handled here (not a
+    // separate pass, not a CSS class) because this function already runs
+    // every frame for every card off the exact key === gapKey condition
+    // the highlight needs, AND face.style.borderColor is already
+    // inline-set every full repaint (paintCards, TIER_RIM/EARNED_RIM) — an
+    // inline write always beats a CSS class selector regardless of
+    // specificity, so a CSS-only .gap-active rule silently never won
+    // (index.html's original attempt). `key != null` guard: relaxCardGap's
+    // settle() calls this with key/gapKey BOTH null (gapKey is cleared
+    // just before), which would otherwise read as a false match and strand
+    // the highlight on. Falls back to el.dataset.restBorderColor (stashed
+    // by paintCards alongside its own borderColor write) rather than "" —
+    // clearing to empty would drop back to .card-face's unstyled default
+    // border, not this card's real tier/earned color.
+    // Excludes the expanded card outright (2026-08-15 bug fix) — the
+    // highlight is a ribbon-deck concept ("which card would a click act
+    // on"), meaningless once a card has actually expanded below the deck;
+    // without this, the highlight rode down with the expanding card's own
+    // animateCardTo transition (border/glow visibly traveling to the
+    // enlarged slot) since nothing had ever cleared gap-active on expand.
+    const isGapActive = key != null && key === gapKey && key !== cardExpandedKey;
+    el.classList.toggle("gap-active", isGapActive);
+    const faceEl = el.firstChild;
+    if (faceEl) faceEl.style.borderColor = isGapActive ? GAP_ACTIVE_BORDER : el.dataset.restBorderColor || "";
+    if (key === gapKey) {
+      el.style.transform = `translateX(${gapOffsetPx}px)`;
+      // Label does NOT ride with the card (2026-08-15 follow-up — this WAS
+      // the original Stage 5 design, "have the label... move with the
+      // card... reinforce the fact that the card we're focusing on has the
+      // same label," but Scott's later feel-test: pixel-for-pixel tracking
+      // the fast traveling card made the label "nearly impossible to read."
+      // Replacement lives in updateLabelGapCenter/labelGapCenterPx — a
+      // separately-eased position stable while gapKey stays the same, only
+      // re-targeted at a handoff. Nothing to do here anymore.)
+    } else if (side === "right" && rightPileOffsetPx !== 0) {
+      el.style.transform = `translateX(${rightPileOffsetPx}px)`;
+    } else if (side === "left" && leftPileOffsetPx !== 0) {
+      el.style.transform = `translateX(${leftPileOffsetPx}px)`;
+    } else {
+      el.style.transform = "";
+    }
+  }
+
+  // Core position formula: given raw cursor X in #ribbon's own coordinate
+  // space (offsetLeft space — same space cardLayout's seg.x lives in),
+  // find which gap it falls in and compute that gap's card's lerp offset.
+  // "Piles are fixed, only the traveling card moves" (2026-08-15 rebuild,
+  // Scott's catch on the previous cut: the right pile was re-shifting
+  // every frame in lockstep with the traveling card, which is why the gap
+  // never read as visible — the two were moving together, so no
+  // separation ever opened between them). The LEFT pile boundary is
+  // always -CARD_GAP_HALF_PX and the RIGHT pile boundary is always
+  // +CARD_GAP_HALF_PX — both fixed constants, only ever stepping (not
+  // easing) when gapKey itself changes at a handoff. The traveling card
+  // is the only thing that's a continuous function of cursorX, lerping
+  // between those same two fixed boundaries. (Centering fix, same day:
+  // both boundaries used to be 0 and CARD_GAP_MAX_PX — i.e. the gap's
+  // left edge was pinned to the left pile's untouched rest position — now
+  // split evenly so the cursor reads as sitting in the gap's middle.)
+  function updateCardGap(cursorX) {
+    // The expanded card (if any) has left the deck row entirely — it's
+    // WAAPI-driven to its own expanded slot below the deck, so gap math
+    // against its rest x would be meaningless there. But scanning past it is
+    // still allowed once the cursor clears the post-click dead zone: within
+    // CARD_GAP_HALF_PX of the click point, hold the gap exactly where it was
+    // (stable target for the click-then-move-down gesture); past that, latch
+    // the dead zone off for good and fall through to live scanning below.
+    if (cardExpandedKey != null && gapDeadZoneActive) {
+      if (Math.abs(cursorX - gapFreezeX) <= CARD_GAP_HALF_PX) return;
+      gapDeadZoneActive = false;
+    }
+    const segs = lastCardSegs;
+    if (!segs.length) return;
+    const wasInactive = gapKey == null; // entry-ease trigger, see gapEnterT0's comment
+    // Gap i is the span between segs[i]'s rest left edge and segs[i+1]'s —
+    // segs[i] is the traveling card for that whole span (deliberately the
+    // LEFT card of the pair, not the right: "the card currently hovered/
+    // peak stays traveling until fully handed off," decided explicitly
+    // during design — see decisions/timeline_design.md). Before the first
+    // card and after the last, there is no gap to travel across.
+    let i = -1;
+    for (let j = 0; j < segs.length - 1; j++) {
+      if (cursorX >= segs[j].x && cursorX < segs[j + 1].x) {
+        i = j;
+        break;
+      }
+    }
+    let frac; // 0 = at the gap's near/left boundary, 1 = at the far/right boundary
+    if (i === -1) {
+      const nearest = cursorX < segs[0].x ? segs[0] : segs[segs.length - 1];
+      gapKey = nearest.key;
+      frac = cursorX < segs[0].x ? 0 : 1;
+    } else {
+      const left = segs[i];
+      const right = segs[i + 1];
+      const span = right.x - left.x;
+      frac = span > 0 ? Math.min(1, Math.max(0, (cursorX - left.x) / span)) : 0;
+      gapKey = left.key;
+    }
+    // Card moves AGAINST the cursor, not with it (design doc: "as I
+    // traverse right to left of the expansion, the target card moves left
+    // to right" — cursor and card close the distance from opposite ends).
+    // At the gap's near (left) edge — cursor just arrived from the left,
+    // card is furthest right, i.e. still reaching TOWARD where the cursor
+    // came from — offset is at its max (+CARD_GAP_HALF_PX, matching the
+    // right pile's own fixed position); it eases down to -CARD_GAP_HALF_PX
+    // (matching the left pile's fixed position) as the cursor advances
+    // toward the right boundary, where handoff to the next card happens.
+    // (1 - frac), not frac, for the direction; the -CARD_GAP_HALF_PX offset
+    // recenters the whole lerp range around 0 instead of 0..CARD_GAP_MAX_PX.
+    //
+    // These three are the cursor-driven TARGETs, not necessarily what gets
+    // painted this frame (2026-08-15, entry-ease follow-up) — see
+    // applyGapOffsets below, which either writes them straight through
+    // (steady state) or eases the painted values toward them (entry, first
+    // GAP_ENTER_MS after a gap opens).
+    const targetGapOffsetPx = (1 - frac) * CARD_GAP_MAX_PX - CARD_GAP_HALF_PX;
+    const targetLeftPileOffsetPx = -CARD_GAP_HALF_PX;
+    const targetRightPileOffsetPx = CARD_GAP_HALF_PX;
+    if (wasInactive) {
+      // Fresh entry: start painted offsets at identity (0) and let
+      // applyGapOffsets ease them toward the target below, instead of
+      // snapping straight to it — the open mirrors the existing close.
+      gapOffsetPx = 0;
+      leftPileOffsetPx = 0;
+      rightPileOffsetPx = 0;
+      gapEnterT0 = performance.now();
+    }
+    applyGapOffsets(targetGapOffsetPx, targetLeftPileOffsetPx, targetRightPileOffsetPx);
+    // Full pass every call, not just the traveling card (the SET of cards
+    // in each pile changes as gapKey itself moves from gap to gap, so a
+    // card that changed piles since the last call needs its transform
+    // explicitly reset, not just left at its last value). segs is already
+    // in chronological/left-to-right rest-x order, so index vs. gapKey's
+    // own index is exactly the left/right pile split.
+    const gapIdx = segs.findIndex((s) => s.key === gapKey);
+    for (let j = 0; j < segs.length; j++) {
+      const s = segs[j];
+      const el = cardEls.get(s.key);
+      if (!el) continue;
+      applyCardTransform(el, s.key, j === gapIdx ? null : j > gapIdx ? "right" : "left");
+    }
+    // The card IN THE GAP is the sole hover/label target while a gap is
+    // active (2026-08-15, Scott's catch): "there should always be a
+    // concept of a card in the gap... only the card in the gap should be
+    // the label that is shown, and that label should animate across the
+    // gap with the card." gapKey already IS that card — updateCardGap is
+    // now the single authority for cardHoverText whenever a gap exists,
+    // superseding raw pointerover (which would otherwise show whatever
+    // STATIC neighbor the cursor happens to be physically over). Runs
+    // every pointermove, so this stays correct continuously, not just at
+    // the moment of a DOM element-enter.
+    //
+    // Label X itself is NOT gapOffsetPx (2026-08-15 follow-up, Scott: the
+    // label riding pixel-for-pixel with the fast-traveling card made it
+    // "nearly impossible to read") — updateLabelGapCenter (below) tracks a
+    // separately-eased position, stable while gapKey stays the same and
+    // only re-targeted (then eased, not snapped) at a handoff.
+    updateLabelGapCenter(segs[gapIdx]);
+    const gapEl = cardEls.get(gapKey);
+    if (gapEl !== cardEls.get(cardExpandedKey)) {
+      showCardHoverTextFor(gapEl, gapKey, labelGapCenterPx);
+    }
+  }
+
+  // Exit relax (Stage 5): the one place actual time-based easing applies
+  // — cursor has left #ribbon, so there's no cursor X left to derive a
+  // position from. Plain JS rAF tween, not a CSS transition (index.html's
+  // .card comment explains why: a CSS transition would also fight the
+  // live per-pointermove writes above while the pointer is still moving).
+  const GAP_EXIT_MS = 180;
+  // Entry ease (2026-08-15 follow-up, Scott: "can we add an animated open
+  // as well? just the reverse"): same duration as exit, for symmetry — see
+  // applyGapOffsets/gapEnterT0's own comments for how entry differs
+  // mechanically (has to keep tracking a live cursor, exit doesn't).
+  const GAP_ENTER_MS = 180;
+  function relaxCardGap() {
+    if (gapRafId != null) cancelAnimationFrame(gapRafId);
+    // Bug fix (2026-08-15): if gapKey still equals cardExpandedKey (true
+    // right after a click-to-expand — nothing resets gapKey synchronously
+    // at expand time, only the next live scan would, and that scan is
+    // exactly what this function runs INSTEAD OF), settle it immediately
+    // rather than let the eased step() loop below run its translateX slide
+    // against the expanded card's own element. lastCardSegs already
+    // excludes the expanded card (so gapIdx below correctly comes back -1,
+    // pile keys empty) — but the TRAVELING card itself is read straight
+    // from gapKey, not from lastCardSegs, so that one card's eased slide
+    // was the one path the lastCardSegs filter didn't cover: the expanded
+    // card visibly sliding when the cursor returned to its old deck X.
+    if (gapKey === cardExpandedKey) {
+      gapKey = null;
+      gapOffsetPx = 0;
+      leftPileOffsetPx = 0;
+      rightPileOffsetPx = 0;
+      return;
+    }
+    // Pile keys: snapshotted once at the start of the relax, not
+    // recomputed per tick — the SET doesn't change mid-relax (no cursor
+    // input driving it anymore), only the offset magnitudes do.
+    const gapIdx = lastCardSegs.findIndex((s) => s.key === gapKey);
+    const rightPileKeys = gapIdx === -1 ? [] : lastCardSegs.slice(gapIdx + 1).map((s) => s.key);
+    const leftPileKeys = gapIdx === -1 ? [] : lastCardSegs.slice(0, gapIdx).map((s) => s.key);
+    const settle = () => {
+      gapRafId = null;
+      gapEnterT0 = null; // in case exit interrupted a still-in-flight entry ease
+      const key = gapKey;
+      gapKey = null;
+      gapOffsetPx = 0;
+      leftPileOffsetPx = 0;
+      rightPileOffsetPx = 0;
+      const el = key != null ? cardEls.get(key) : null;
+      if (el) applyCardTransform(el, null, null);
+      for (const k of rightPileKeys) {
+        const pEl = cardEls.get(k);
+        if (pEl) applyCardTransform(pEl, null, null);
+      }
+      for (const k of leftPileKeys) {
+        const pEl = cardEls.get(k);
+        if (pEl) applyCardTransform(pEl, null, null);
+      }
+    };
+    if (gapKey == null || (gapOffsetPx === 0 && leftPileOffsetPx === 0 && rightPileOffsetPx === 0)) {
+      settle();
+      return;
+    }
+    const key = gapKey;
+    const startCard = gapOffsetPx;
+    const startLeftPile = leftPileOffsetPx;
+    const startRightPile = rightPileOffsetPx;
+    const t0 = performance.now();
+    const step = (now) => {
+      const t = Math.min(1, (now - t0) / GAP_EXIT_MS);
+      gapOffsetPx = startCard * (1 - t);
+      leftPileOffsetPx = startLeftPile * (1 - t);
+      rightPileOffsetPx = startRightPile * (1 - t);
+      const el = cardEls.get(key);
+      if (el) applyCardTransform(el, key, null);
+      for (const k of rightPileKeys) {
+        const pEl = cardEls.get(k);
+        if (pEl) applyCardTransform(pEl, null, "right");
+      }
+      for (const k of leftPileKeys) {
+        const pEl = cardEls.get(k);
+        if (pEl) applyCardTransform(pEl, null, "left");
+      }
+      if (t < 1) {
+        gapRafId = requestAnimationFrame(step);
+      } else {
+        settle();
+      }
+    };
+    gapRafId = requestAnimationFrame(step);
+  }
+
+  {
+    const ribbon = document.getElementById("ribbon");
+    ribbon.addEventListener("pointermove", (ev) => {
+      if (gapRafId != null) {
+        cancelAnimationFrame(gapRafId); // live cursor input pre-empts any in-flight exit relax or entry-ease self-tick
+        gapRafId = null;
+      }
+      const rect = ribbon.getBoundingClientRect();
+      lastCursorX = ev.clientX - rect.left; // entry-ease's self-driven rAF re-tick (applyGapOffsets) needs this when the cursor itself hasn't moved
+      ribbonHovered = true;
+      updateCardGap(lastCursorX);
+    });
+    ribbon.addEventListener("pointerleave", () => {
+      ribbonHovered = false;
+      // Dead-zone freeze survives leaving the ribbon (the move onto the
+      // expanded card below routinely exits the ribbon's own bottom edge).
+      if (cardExpandedKey != null && gapDeadZoneActive) return;
+      relaxCardGap();
+    });
+    // Click redirect (2026-08-15, Scott's catch — same root cause as the
+    // label bug above, same fix shape): "there should always be a concept
+    // of a card in the gap... as long as there's a gap opened, only the
+    // card in the gap should open on click." Per-card el.onclick (set in
+    // paintCards) is bound to whatever DOM element receives the click,
+    // which is the STATIC neighbor once a sibling has traveled away from
+    // its own screen position — same DOM-hit-testing mismatch as the
+    // label bug, not a second issue. Fix takes the SAME shape as the label
+    // fix (redirect to gapKey, don't touch geometry/z-index/DOM order):
+    // capture phase, so this runs and can stopPropagation BEFORE the
+    // clicked element's own bubble-phase onclick fires. Only intercepts
+    // while a gap is genuinely active (gapKey set AND not already the
+    // expanded card, matching updateCardGap's own suppression) — outside
+    // a gap, cards behave exactly as before, untouched.
+    ribbon.addEventListener(
+      "click",
+      (ev) => {
+        if (gapKey == null || gapKey === cardExpandedKey) return;
+        const target = ev.target.closest(".card");
+        if (!target) return; // clicks outside any card (e.g. empty ribbon space) pass through unchanged
+        // Bug fix (2026-08-15): a click on the ALREADY-EXPANDED card (its
+        // close button, its body, anywhere inside it) must never be
+        // redirected — the expanded card lives below the deck row, still
+        // inside #ribbon's DOM, and gapKey keeps tracking whatever the
+        // cursor last scanned over up in the deck; those two can easily
+        // disagree while the user reaches down to close the open card.
+        // Without this guard, closing re-triggered toggleCardExpand(gapKey,
+        // ...) on a DIFFERENT card before closeBtn's own bubble-phase
+        // handler ever ran (this listener is capture-phase, so it always
+        // goes first) — closing looked like "a previous card reopens."
+        if (target === cardEls.get(cardExpandedKey)) return;
+        ev.stopPropagation();
+        ev.preventDefault();
+        toggleCardExpand(gapKey, Math.max(CARD_TIER_H.high, 1));
+      },
+      true
+    );
+  }
+
   // Click-to-expand state (Stage 2, distinct from the dormant fence
   // ribbon's own `expandedKey` above — named separately so the two don't
   // get confused while the old code sits alongside this, per the plan's
@@ -2724,8 +2415,15 @@
     const width = Math.round(nativeW * scale);
     const height = Math.round(nativeH * scale);
     const centerX = deck.left + deck.width / 2;
+    // Clamp to the wrap's current scroll position, not 0: .card is
+    // positioned absolute inside the scrolling wrap, so left/top are
+    // scroll-content coordinates, and wrapEl.scrollLeft is where the
+    // visible viewport's left edge currently sits in that space. Cards
+    // near the left edge would otherwise center under the cursor and run
+    // off-screen.
+    const minLeft = wrapEl.scrollLeft + CARD_EXPAND_VIEWPORT_MARGIN;
     return {
-      left: Math.round(centerX - width / 2),
+      left: Math.max(Math.round(centerX - width / 2), minLeft),
       top: Math.round(deckBottom + CARD_EXPAND_GAP),
       width,
       height,
@@ -2756,7 +2454,13 @@
     };
     const face = el.firstChild;
     const fromRotate = /rotateY\(([-\d.]+)deg\)/.exec(face.style.transform);
-    const startDeg = fromRotate ? parseFloat(fromRotate[1]) : CARD_SWIVEL_DEG;
+    const startDeg = fromRotate ? parseFloat(fromRotate[1]) : swivelDegFor(el._e && el._e.band);
+    // Only the collapse-to-deck callers pass a nonzero rotateDeg (expand
+    // always flattens to 0, where the pivot is moot) — both animate `top`
+    // TOWARD target.top, so that's the right basis, not a per-frame value.
+    const pivotPx = swivelPivotPx(target.top);
+    face.style.transformOrigin = `0px ${pivotPx}px`;
+    el.style.perspectiveOrigin = `0px ${pivotPx}px`;
 
     // Scaling (left/width/height/perspective) finishes at CARD_EXPAND_SIZE_
     // DONE_AT (Scott, 2026-08-11: "scaling be done in roughly 70-80%... of
@@ -2826,17 +2530,68 @@
 
     if (prevKey === key) {
       // Collapse the currently-expanded card back to its deck spot.
+      // Bug fix (2026-08-15): closing while parked on a child carousel item
+      // used to leave that child's screenshot/tipData/onclick on the deck
+      // face — toggleCardExpand never repaints (see comment below), so
+      // nothing else would restore the container's own view. Snap back to
+      // the container (index 0) BEFORE collapsing, same as reopening does.
+      if (cardCarouselIndex !== 0) selectCarouselItem(el, 0);
       cardExpandedKey = null;
+      // Bug fix (2026-08-15): lastCardSegs' expanded-card exclusion (see
+      // paintCards) is only as fresh as the last REPAINT (~every 10s / on
+      // data change), but cardExpandedKey changes on every click — live
+      // scanning (updateCardGap) right after this click, before the next
+      // repaint lands, would otherwise still find this card's stale entry
+      // (or lack of one) in lastCardSegs. rest-x/w/h don't change between
+      // paints (cardLayout is a pure function of events, unaffected by
+      // expand state), so re-syncing the ONE entry that changed — no
+      // reflow, no data recompute — is enough: restore this card's rest
+      // slot (fullCardSeg, stashed at expand time below) back into the
+      // list, in its original chronological position.
+      restoreFullCardSeg();
       el._closeBtn.hidden = true;
       el._info.hidden = true;
-      el.classList.remove("expanded"); // restores the tier-low dim scrim (CSS), same direct-set-on-click reasoning as _closeBtn/_info above
+      el.classList.remove("expanded"); // same direct-set-on-click reasoning as _closeBtn/_info above
       hideCardChildRow();
-      animateCardTo(el, cardDeckGeom(el), CARD_SWIVEL_DEG, maxH);
+      animateCardTo(el, cardDeckGeom(el), swivelDegFor(el._e && el._e.band), maxH);
       setRibbonExpandedHeight(maxH, null);
+      // Gap stays open through the click; resolve it now that the card is
+      // back in the deck — resume live tracking if the cursor's still over
+      // the ribbon, else ease it shut like an ordinary pointerleave.
+      gapDeadZoneActive = false;
+      if (ribbonHovered) updateCardGap(lastCursorX);
+      else relaxCardGap();
       return;
     }
 
+    // The expanding card must not carry its live gap translateX/Y offset
+    // into animateCardTo's target below — but animateCardTo only ever
+    // animates left/top/width/height/perspective + the face's rotateY, never
+    // .card's own transform, so the offset just rides along harmlessly and
+    // needs no explicit clearing here.
+    if (gapRafId != null) {
+      cancelAnimationFrame(gapRafId);
+      gapRafId = null;
+    }
+    gapEnterT0 = null; // in case expand interrupted a still-in-flight entry ease
+
+    // Fresh dead zone for this expand, including when swapping directly
+    // between two expanded cards via a live-scan click.
+    gapDeadZoneActive = true;
+    gapFreezeX = lastCursorX;
+
+    // Restore the PREVIOUS expanded card's entry (if any — direct swap
+    // between two expanded cards via live-scan click) before pulling this
+    // new one out, same immediacy reasoning as the collapse branch above.
+    restoreFullCardSeg();
     cardExpandedKey = key;
+    // Pull THIS card's entry out of lastCardSegs immediately (see
+    // fullCardSeg's own comment) — stash it so collapse can restore it
+    // without needing to re-run cardLayout.
+    {
+      const idx = lastCardSegs.findIndex((s) => s.key === key);
+      if (idx !== -1) fullCardSeg = lastCardSegs.splice(idx, 1)[0];
+    }
     cardCarouselIndex = 0; // always reopen on the container itself, never a remembered child
     // paintCards is the only other writer of _closeBtn.hidden/_info.hidden,
     // and it only runs on a data repaint — set them directly here too so
@@ -2855,8 +2610,21 @@
     el._closeBtn.hidden = false;
     fillCardInfo(el);
     el._info.hidden = false;
-    el.classList.add("expanded"); // suppresses the tier-low dim scrim (CSS) immediately, not on next repaint
-    if (prevEl) animateCardTo(prevEl, cardDeckGeom(prevEl), CARD_SWIVEL_DEG, maxH);
+    el.classList.add("expanded"); // set immediately, not on next repaint (matches _closeBtn/_info above)
+    // Strip the gap highlight explicitly (2026-08-15 bug fix): paintCards'
+    // deck-repaint loop skips applyCardTransform entirely for whichever
+    // card is cardExpandedKey (see its own "expanded cards are exempt"
+    // comment) — so once a card expands, NOTHING ever calls
+    // applyCardTransform for it again to clear gap-active, no matter what
+    // gapKey does afterward. The card almost always WAS gap-active at the
+    // instant of the click (that's the card the click redirect targets),
+    // so without this it expands still carrying the blue highlight
+    // forever. Restore the plain rest color directly, same fallback
+    // applyCardTransform itself uses.
+    el.classList.remove("gap-active");
+    const faceEl = el.firstChild;
+    if (faceEl) faceEl.style.borderColor = el.dataset.restBorderColor || "";
+    if (prevEl) animateCardTo(prevEl, cardDeckGeom(prevEl), swivelDegFor(prevEl._e && prevEl._e.band), maxH);
     const items = carouselItemsOf(el._e);
     const hasChildren = items.length > 1;
     const target = cardExpandGeom(el, maxH, hasChildren);
@@ -2893,12 +2661,19 @@
     el._img.removeAttribute("src");
     if (ids.length) {
       const keys = ids.map((id) => "snap:" + id);
+      // Own token, not a re-check against cardExpandedKey: collapse
+      // (2026-08-15 fix) legitimately calls this for index 0 and THEN nulls
+      // cardExpandedKey in the same tick, which would make the old
+      // cardEls.get(cardExpandedKey) !== el guard always look stale and
+      // silently drop the fetch, leaving the face blank. A fetch is only
+      // truly stale once a DIFFERENT call (child click or another
+      // selectCarouselItem) has superseded it on this same el.
+      const token = Symbol();
+      el._carouselFetchToken = token;
       chrome.storage.local
         .get(keys)
         .then((r) => {
-          // Stale by the time this resolved: either a different card is now
-          // expanded, or this same card moved to a different carousel item.
-          if (cardEls.get(cardExpandedKey) !== el || cardCarouselIndex !== index) return;
+          if (el._carouselFetchToken !== token) return;
           const stored = ids.map((id) => r["snap:" + id]).find(Boolean);
           if (!stored) return;
           el._img.src = stored;
@@ -2999,9 +2774,14 @@
   });
 
   // Escape (the third close path). No target check needed — Escape has no
-  // other meaning on this page.
+  // other meaning on this page. preventDefault for the same native-host
+  // reason as the arrow-key handler above (system beep on unhandled
+  // keydown in a real NSResponder chain — see that comment).
   document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") closeExpandedCard();
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeExpandedCard();
+    }
   });
 
   // Grows #ribbon (and so #ribbon-wrap, which sizes to its only child) to
@@ -3029,10 +2809,74 @@
 
   function paintCards(events, hostNames) {
     const { segs, total } = cardLayout(events);
+    // Stage 5: refreshed every paint so the hover-gap effect's boundary
+    // lookup (updateCardGap) never reads stale rest positions after a
+    // repaint (day paging, live data refresh, tier changes) — gapKey
+    // itself is left alone here; the next pointermove (or the applyCard-
+    // Transform calls below, for the currently-gapped card) reconciles it
+    // against the new layout. gapBlockIdx: same "index > gapKey's own
+    // index" block-shift boundary updateCardGap uses, recomputed against
+    // THIS paint's fresh segs (a repaint mid-hover must not leave a card
+    // block-shifted, or not, based on the previous paint's ordering).
+    //
+    // lastCardSegs EXCLUDES the expanded card (2026-08-15, structural fix —
+    // "if it's expanded, it's not really in the ribbon"): this is the one
+    // list updateCardGap/relaxCardGap scan to find gaps/piles, and an
+    // expanded card has already left the deck row for its own WAAPI-driven
+    // slot below — including it there meant every consumer of that scan had
+    // to separately remember "oh, except the expanded one" (the click
+    // redirect, hover-text suppression, gap-active exclusion, and this
+    // function's own translateX guard all grew their own copy of that
+    // check, and one was still missed — the bug where resumed scanning
+    // visibly translateX'd the already-expanded card). Filtering ONCE here
+    // means gap adjacency naturally treats the expanded card's former left/
+    // right neighbors as directly adjacent, same as if it were never laid
+    // out at all — no separate guard needed at each scan site.
+    // segs itself (unfiltered) still keeps the expanded card's entry — its
+    // rest x/y still needs to exist for the per-card loop below (dataset
+    // bookkeeping, animating back to the deck on collapse) and for every
+    // OTHER card's uniform CARD_STEP position to stay correct.
+    lastCardSegs = segs.filter((s) => s.key !== cardExpandedKey);
+    // Keep fullCardSeg (toggleCardExpand's stash of the expanded card's own
+    // rest slot, restored on collapse) in sync with THIS repaint's fresh
+    // positions — a repaint can legitimately land while a card is expanded
+    // (day paging, live data refresh; see the "must not overwrite mid-
+    // animation" guard below), and collapse must restore the CURRENT rest
+    // slot, not whatever stale one was captured back at click time.
+    if (cardExpandedKey != null) {
+      fullCardSeg = segs.find((s) => s.key === cardExpandedKey) || null;
+    }
+    const gapBlockIdx = segs.findIndex((s) => s.key === gapKey);
 
     const ribbon = document.getElementById("ribbon");
     const maxH = Math.max(CARD_TIER_H.high, 1);
-    ribbon.style.width = total + "px";
+    // + CARD_GAP_MAX_PX (2026-08-15 follow-up): the block-shift fix above
+    // moves the right-hand block up to CARD_GAP_MAX_PX past its rest
+    // position via `transform`, which — per the CSS spec — does NOT grow
+    // an element's layout/scroll size. Without this padding, #ribbon-wrap's
+    // overflow-x: auto clips the shifted tail instead of it being
+    // scrollable into view whenever the gap is live near the right edge of
+    // the deck. Reserved unconditionally (not just while a gap is active)
+    // so #ribbon's width never jumps between hovered/idle, which would
+    // itself shift scroll position underfoot. Kept as the full
+    // CARD_GAP_MAX_PX (not just CARD_GAP_HALF_PX, even though the right
+    // pile itself now only ever shifts by the half distance) — cheap slack,
+    // no harm in reserving more than currently needed on this side.
+    ribbon.style.width = total + CARD_GAP_MAX_PX + "px";
+    // Left-side counterpart (2026-08-15, centering fix): the left pile now
+    // also shifts — by -CARD_GAP_HALF_PX — while a gap is active, which
+    // would otherwise carry the leftmost cards left of #ribbon-wrap's own
+    // left edge (clipped, since scrollLeft can't go negative — #ribbon is
+    // left-justified at rest by design, see index.html's #ribbon-wrap
+    // comment). A permanent CARD_GAP_HALF_PX left margin reserves exactly
+    // enough room for that shift without ever clipping. NOT the same
+    // mechanism as the lead-spacer that was tried and reverted for zoom
+    // (2026-08-08, index.html's #ribbon-wrap comment) — that was a large
+    // spacer div that made scrollLeft:0 show blank space and read as
+    // drifting; this is a small fixed margin sized to a real, permanent
+    // shift the gap effect performs, not a zoom-anchoring device, and
+    // (being constant) never itself moves under panning.
+    ribbon.style.marginLeft = CARD_GAP_HALF_PX + "px";
     // + CARD_HOVER_TEXT_H reserves room for cardHoverText below the deck —
     // see that constant's comment: #ribbon-wrap clips anything positioned
     // below #ribbon's own height, so the hover-text band must be counted
@@ -3051,7 +2895,7 @@
 
     const seen = new Set();
     const snapFetches = [];
-    for (const s of segs) {
+    for (const [j, s] of segs.entries()) {
       seen.add(s.key);
       let el = cardEls.get(s.key);
       if (!el) {
@@ -3118,11 +2962,36 @@
         // projected width — reads the same regardless of tier; origin pinned
         // to the same left edge the rotation itself is anchored to.
         el.style.perspective = deckPerspective + "px";
-        face.style.transform = `rotateY(${CARD_SWIVEL_DEG}deg)`;
+        // Shared pivot (see CARD_PIVOT_Y_FRAC/swivelPivotPx), set on both
+        // the rotated element (transform-origin) and its parent
+        // (perspective-origin — must live on the parent).
+        {
+          const pivotPx = swivelPivotPx(maxH - s.h);
+          face.style.transformOrigin = `0px ${pivotPx}px`;
+          el.style.perspectiveOrigin = `0px ${pivotPx}px`;
+        }
+        face.style.transform = `rotateY(${swivelDegFor(s.band)}deg)`;
+        // Rest border color, stashed BEFORE applyCardTransform (below) so
+        // its gap-active branch can restore exactly this value when the
+        // card is NOT the gap card, instead of guessing/clearing to an
+        // unstyled default. See applyCardTransform's own comment for why
+        // this can't just be a CSS rule.
+        el.dataset.restBorderColor =
+          s.band === "high" && hasEarnedHigh(s.e) ? EARNED_RIM : TIER_RIM[s.band];
+        // Stage 5: reapply this card's current gap-effect transform (its
+        // own live offset if it's the traveling card, a pile shift if it's
+        // left/right of the gap, identity otherwise) — a freshly-created
+        // card, or one whose transform predates this paint, must not sit
+        // at a stale value. Expanded cards are exempt (see the `s.key !==
+        // cardExpandedKey` guard this sits inside): they're WAAPI-driven
+        // and never participate in the gap effect.
+        applyCardTransform(
+          el,
+          s.key === gapKey ? gapKey : null,
+          s.key === gapKey ? null : j > gapBlockIdx ? "right" : "left"
+        );
       }
-      el.style.perspectiveOrigin = "left center";
       face.style.background = TIER_FILL[s.band];
-      face.style.borderColor = s.band === "high" && hasEarnedHigh(s.e) ? EARNED_RIM : TIER_RIM[s.band];
       el.classList.toggle("earned-high", s.band === "high" && hasEarnedHigh(s.e));
       el.classList.toggle("tier-low", s.band === "low");
 
@@ -3139,9 +3008,6 @@
       const isExpanded = s.key === cardExpandedKey;
       el._closeBtn.hidden = !isExpanded;
       el._info.hidden = !isExpanded;
-      // .expanded also drives the .tier-low dim scrim's suppression (CSS) —
-      // see that rule's comment for why demotion doesn't apply once a card
-      // is committed-to via click.
       el.classList.toggle("expanded", isExpanded);
 
       // Snapshot: eager fetch (Stage 1 needs every visible card's image up

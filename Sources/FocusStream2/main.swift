@@ -588,9 +588,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sessionManager?.accrueHeartbeat(atMs: FrontmostWatcher.nowMs())
         }
 
-        // Phase 4 — hotkey toggles the overlay panel (static placeholder
-        // content for now; see PHASES.md).
-        overlayPanel = OverlayPanel()
+        // Phase 4/5 — hotkey toggles the overlay panel, now hosting the
+        // forked Sources/Dashboard/ code reading live via nc:// (PHASES.md
+        // Phase 5). Same snapshot directory Snapshot.swift already writes
+        // to — one real store, not a second copy (see Phase 5 fork notes).
+        overlayPanel = OverlayPanel(storage: storage, snapshotDir: SnapshotCapture.directory)
         hotkeyWatcher = HotkeyWatcher()
         hotkeyWatcher.onTriggered = { [overlayPanel] in
             overlayPanel?.toggle()

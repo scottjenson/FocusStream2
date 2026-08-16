@@ -48,6 +48,13 @@ fi
 
 cp "$REPO_DIR/.build/release/FocusStream2" "$INSTALL_DIR/FocusStream2"
 
+# Sources/FocusStream2/Dashboard/ (Phase 5 fork) ships as a SwiftPM
+# resource bundle, Bundle.module looks for it next to the executable at
+# runtime — without this copy, OverlayPanel's nc://dashboard/* requests
+# fail with "file does not exist" even though the binary itself is fine.
+rm -rf "$INSTALL_DIR/FocusStream2_FocusStream2.bundle"
+cp -R "$REPO_DIR/.build/release/FocusStream2_FocusStream2.bundle" "$INSTALL_DIR/FocusStream2_FocusStream2.bundle"
+
 echo "[install] writing plist to $PLIST_DEST"
 sed "s|__HOME__|$HOME|g" "$REPO_DIR/scripts/$LABEL.plist" > "$PLIST_DEST"
 

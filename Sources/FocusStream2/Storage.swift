@@ -196,6 +196,16 @@ final class Storage {
         }
     }
 
+    // MARK: - Read access (Phase 5 — dashboard query bridge)
+
+    // Exposes the raw connection to DashboardQuery.swift rather than
+    // duplicating open/prepare/step plumbing here — Storage stays the one
+    // place that owns the sqlite3_open lifecycle, but doesn't need to know
+    // the shape of every SELECT a reader might run against it.
+    func withConnection<T>(_ body: (OpaquePointer?) -> T) -> T {
+        body(db)
+    }
+
     func insertLockInterval(id: String, startMs: Int64, endMs: Int64) {
         let sql = "INSERT INTO lock_intervals (id, start_time_ms, end_time_ms) VALUES (?, ?, ?);"
         var stmt: OpaquePointer?

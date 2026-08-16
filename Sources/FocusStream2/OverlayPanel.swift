@@ -1,18 +1,164 @@
-// Phase 4 — borderless overlay panel hosting a WKWebView, shown/hidden by
-// HotkeyWatcher's Ctrl+Opt+Cmd+H trigger. Static placeholder content only
-// (see PHASES.md Phase 4) — deliberately no live data wiring yet; that's
-// scoped separately (5c's webview<->Swift bridge applies here too, once
-// this step is confirmed working).
+// Phase 4/5 — borderless, full-screen overlay panel hosting the forked
+// dashboard rendering code (Sources/FocusStream2/Dashboard/, see PHASES.md
+// Phase 5) in a WKWebView, shown/hidden by HotkeyWatcher's Ctrl+Opt+Cmd+H
+// trigger.
 //
-// NSPanel (not NSWindow) + .nonactivatingPanel: lets the panel show without
-// stealing focus/activating the app, closer to the Spotlight/Expose feel
-// this is meant to have. .floating level keeps it above normal windows.
+// Data bridge: a custom `nc://` WKURLSchemeHandler, not a JSON file.
+// dashboard.js can't open SQLite itself (no browser engine can); Swift
+// already owns the connection (Storage.swift), so it answers
+// `nc://sessions` with a live query every time dashboard.js's loadData()
+// fetches it — no file ever written, so there's no staleness/regeneration
+// question. Mirrors the write-side shape (JS -> Swift -> SQLite via
+// Native Messaging for the Chrome extension) rather than introducing a
+// new kind of bridge.
+//
+// fetch() against this custom scheme silently never reaches the
+// registered handler in WKWebView — "TypeError: Load failed" with no
+// scheme-task start log line at all. dashboard.js uses XMLHttpRequest
+// instead for both the sessions and snapshot loads; this handler answers
+// with an HTTPURLResponse (not a bare URLResponse) for the same reason.
 
 import AppKit
 import WebKit
 
-final class OverlayPanel {
+// A borderless NSPanel refuses key/main status and first-responder by
+// default — without this override, the hosted WKWebView never receives
+// pointermove/requestAnimationFrame/keyboard events at all (not
+// throttled, outright suspended while non-key). Also needs
+// NSWindow.acceptsMouseMovedEvents = true (set in makePanel()) — a
+// separate, unrelated default that gates mouseMoved delivery independent
+// of key status.
+final class KeyCapablePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+}
+
+final class OverlayPanel: NSObject, WKScriptMessageHandler, WKURLSchemeHandler {
     private var panel: NSPanel?
+    private var webView: WKWebView?
+    private let storage: Storage
+    private let snapshotDir: URL
+
+    init(storage: Storage, snapshotDir: URL) {
+        self.storage = storage
+        self.snapshotDir = snapshotDir
+    }
+
+    // JS console errors / uncaught exceptions inside the webview are
+    // otherwise invisible outside a WebKit inspector — this project's
+    // primary debugging surface is the log (CLAUDE.md), so forward them
+    // there. Installed on every page load, independent of whichever
+    // content the webview is currently showing.
+    private static let consoleBridgeName = "ncConsoleBridge"
+
+    private static let consoleBridgeScript = """
+    (function () {
+      function send(kind, text) {
+        try {
+          window.webkit.messageHandlers.\(consoleBridgeName).postMessage(kind + ': ' + text);
+        } catch (e) {}
+      }
+      window.addEventListener('error', function (e) {
+        send('error', e.message + ' (' + e.filename + ':' + e.lineno + ')');
+      });
+      window.addEventListener('unhandledrejection', function (e) {
+        send('unhandledrejection', String(e.reason));
+      });
+      var origError = console.error;
+      console.error = function () {
+        send('console.error', Array.from(arguments).map(String).join(' '));
+        origError.apply(console, arguments);
+      };
+    })();
+    """
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        print("[NC overlay] webview \(message.body)")
+    }
+
+    // MARK: - nc:// scheme handler
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url else {
+            urlSchemeTask.didFailWithError(URLError(.badURL))
+            return
+        }
+
+        switch url.host {
+        case "sessions":
+            let data = DashboardQuery.sessionsJSON(storage: storage)
+            respond(urlSchemeTask, data: data, mimeType: "application/json")
+
+        case "snapshot":
+            // nc://snapshot/<id> — id is the last path component (host is
+            // "snapshot", path is "/<id>").
+            let id = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if let data = DashboardQuery.snapshotData(sessionId: id, snapshotDir: snapshotDir) {
+                respond(urlSchemeTask, data: data, mimeType: "image/jpeg")
+            } else {
+                urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
+            }
+
+        case "dashboard":
+            // nc://dashboard/<file> — the static dashboard files
+            // (index.html, dashboard.js, timeline.js, scoring.js,
+            // assembly.js, transit.js), bundled as a resource (see
+            // Package.swift). Serving these through nc:// too, rather
+            // than file://, is what makes dashboard.js's
+            // `location.protocol === "nc:"` check a reliable "am I in the
+            // real native host" signal.
+            serveDashboardFile(urlSchemeTask, path: url.path)
+
+        default:
+            urlSchemeTask.didFailWithError(URLError(.unsupportedURL))
+        }
+    }
+
+    private func serveDashboardFile(_ task: WKURLSchemeTask, path: String) {
+        let fileName = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !fileName.isEmpty,
+              !fileName.contains(".."), // no path traversal out of the bundled resource dir
+              let resourceURL = Bundle.module.url(forResource: "Dashboard/\(fileName)", withExtension: nil),
+              let data = try? Data(contentsOf: resourceURL)
+        else {
+            task.didFailWithError(URLError(.fileDoesNotExist))
+            return
+        }
+        let mimeType: String
+        switch (fileName as NSString).pathExtension {
+        case "html": mimeType = "text/html"
+        case "js": mimeType = "application/javascript"
+        case "css": mimeType = "text/css"
+        default: mimeType = "application/octet-stream"
+        }
+        respond(task, data: data, mimeType: mimeType)
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        // Requests here complete synchronously within start(), nothing to
+        // cancel mid-flight.
+    }
+
+    private func respond(_ task: WKURLSchemeTask, data: Data, mimeType: String) {
+        guard let url = task.request.url else { return }
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: [
+                "Content-Type": mimeType,
+                "Content-Length": String(data.count),
+                "Access-Control-Allow-Origin": "*",
+            ]
+        )!
+        task.didReceive(response)
+        task.didReceive(data)
+        task.didFinish()
+    }
 
     func toggle() {
         if let panel, panel.isVisible {
@@ -31,16 +177,31 @@ final class OverlayPanel {
             panel = makePanel()
             self.panel = panel
         }
-        centerOnActiveScreen(panel)
-        panel.orderFrontRegardless() // show without activating FocusStream2 or stealing focus
+        // Reload on every show rather than keep one warm page across
+        // toggles — guarantees fresh JS and fresh session data each time,
+        // at the cost of a brief reload flash. Simple and always-correct;
+        // a "keep the page warm, just refresh the data" version is a
+        // possible later optimization if the flash ever matters.
+        webView?.load(URLRequest(url: URL(string: "nc://dashboard/index.html")!))
+        fillActiveScreen(panel)
+        // NSApp.activate + makeKeyAndOrderFront: this app runs as a
+        // background .accessory (main.swift). orderFrontRegardless alone
+        // shows the window without activating the app, but then the panel
+        // never becomes key — activating first is what makes real
+        // visibility AND real key status (see KeyCapablePanel) both land.
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
         print("[NC overlay] shown")
     }
 
     private func makePanel() -> NSPanel {
+        // Provisional size only — fillActiveScreen() (called from show(),
+        // every time) immediately resizes this to the active display's
+        // full frame.
         let size = NSSize(width: 900, height: 600)
-        let panel = NSPanel(
+        let panel = KeyCapablePanel(
             contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
@@ -50,50 +211,38 @@ final class OverlayPanel {
         panel.hasShadow = true
         panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.acceptsMouseMovedEvents = true // see KeyCapablePanel's comment
 
-        let webView = WKWebView(frame: NSRect(origin: .zero, size: size))
+        let contentController = WKUserContentController()
+        contentController.add(self, name: Self.consoleBridgeName)
+        contentController.addUserScript(WKUserScript(
+            source: Self.consoleBridgeScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        let config = WKWebViewConfiguration()
+        config.userContentController = contentController
+        config.setURLSchemeHandler(self, forURLScheme: "nc")
+
+        let webView = WKWebView(frame: NSRect(origin: .zero, size: size), configuration: config)
         webView.autoresizingMask = [.width, .height]
-        webView.layer?.cornerRadius = 12
-        webView.layer?.masksToBounds = true
-        webView.loadHTMLString(Self.placeholderHTML, baseURL: nil)
+        webView.load(URLRequest(url: URL(string: "nc://dashboard/index.html")!))
         panel.contentView = webView
+        self.webView = webView
 
         return panel
     }
 
-    private func centerOnActiveScreen(_ panel: NSPanel) {
-        // NSPanel.center() centers on the *main* window's screen, which is
-        // wrong for a global-hotkey overlay meant to appear wherever the
-        // user currently is — use the screen the mouse cursor is on.
+    // Fills the active screen's full frame. "Active screen" = whichever
+    // display the mouse cursor is on, not NSScreen.main (the screen with
+    // the key window) — this overlay is meant to appear wherever the user
+    // currently is. Recomputed on every show(), not just once at panel
+    // creation, so multi-monitor setups and screen changes between
+    // presses work correctly.
+    private func fillActiveScreen(_ panel: NSPanel) {
         let mouseLocation = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { $0.frame.contains(mouseLocation) } ?? NSScreen.main
         guard let screen else { return }
-        let frame = panel.frame
-        let x = screen.frame.midX - frame.width / 2
-        let y = screen.frame.midY - frame.height / 2
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        panel.setFrame(screen.frame, display: true)
     }
-
-    private static let placeholderHTML = """
-    <!DOCTYPE html>
-    <html>
-    <head>
-    <meta charset="utf-8">
-    <style>
-      html, body {
-        margin: 0; height: 100%;
-        background: rgba(28, 28, 30, 0.92);
-        color: #f2f2f2;
-        font-family: -apple-system, BlinkMacSystemFont, sans-serif;
-        display: flex; align-items: center; justify-content: center;
-        -webkit-user-select: none;
-      }
-      h1 { font-size: 20px; font-weight: 500; opacity: 0.8; }
-    </style>
-    </head>
-    <body>
-      <h1>NC overlay placeholder — Ctrl+Opt+Cmd+H to hide</h1>
-    </body>
-    </html>
-    """
 }

@@ -18,6 +18,7 @@ Package.resolved
 # Logs
 *.log
 
-# Spike-generated data (real captured screenshots/session data, not source)
-spike/dashboard/sessions.json
-spike/dashboard/snapshots/
+# Testing (Playwright harness, testing/check-dashboard.mjs)
+testing/node_modules/
+testing/fixtures/sessions.json
+testing/last-render.png

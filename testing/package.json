@@ -1,0 +1,8 @@
+{
+  "name": "focusstream2-dashboard-testing",
+  "private": true,
+  "description": "Playwright harness for testing Sources/Dashboard/ rendering in isolation, outside the native WKWebView (see PHASES.md Phase 5).",
+  "devDependencies": {
+    "playwright": "^1.62.1"
+  }
+}

@@ -236,8 +236,17 @@
          Left off .card:hover directly (below), not a JS pointerover
          listener — the delegated pointerover handler on #ribbon exists for
          cardHoverText/tooltip positioning, not general hover styling; this
-         doesn't need to hook into that at all. */
-      transition: transform 0.15s ease-out;
+         doesn't need to hook into that at all.
+         transition: transform RETIRED here (Stage 5, 2026-08-15): once
+         timeline.js writes this same transform inline every pointermove
+         for the hover-gap effect, a CSS transition on it would race every
+         one of those writes — each new inline value restarts a 0.15s ease
+         from wherever the last one landed, adding lag between the cursor
+         and the card that the whole point of the pure-cursor-X model was
+         to avoid (see decisions/timeline_design.md). The exit relax-to-
+         rest (the one place easing is still wanted) is done as a JS rAF
+         tween instead, for the same reason — not by re-arming a CSS
+         transition at exit. */
       /* Per-card perspective, fix history (2026-08-11, FOUR rounds — see
          plans/stack-ribbon.md "Stage 1 build log" for the compact version):
          (1) shared perspective on #ribbon put the vanishing point at the
@@ -276,11 +285,15 @@
          timeline.js alongside the rotation — see CARD_PERSPECTIVE_RATIO
          there. */
     }
-    /* :not(.expanded) — the open-below-the-ribbon card shouldn't also
-       riffle; its top is WAAPI-driven (animateCardTo) for the expand/
-       collapse animation, and stacking a hover lift on top of that reads
-       as unintended jitter rather than the deck-scanning cue this is for. */
-    .card:not(.expanded):hover { transform: translateY(-6px); }
+    /* Riffle lift retired outright (Stage 5, 2026-08-15 build, then fully
+       dropped rather than folded in — 2026-08-15 follow-up): the old CSS
+       `.card:not(.expanded):hover { transform: translateY(-6px) }` rule is
+       gone, and the hover-gap effect (timeline.js, CARD_GAP_* / #ribbon
+       pointermove) does NOT reintroduce it — the traveling card's X shift
+       alone is judged to carry the "focus" read now, the extra Y lift is
+       redundant on top of it. .card's inline transform still carries only
+       the gap-offset translateX, written every frame the gap is live. See
+       applyCardTransform. */
     .card-face {
       position: relative;
       box-sizing: border-box;
@@ -289,34 +302,43 @@
       border: 1px solid;
       border-radius: 4px;
       overflow: hidden;
-      /* rotateY angle is set inline by timeline.js from CARD_SWIVEL_DEG —
-         one source of truth instead of a value duplicated in CSS and JS. */
-      transform-origin: left center;
+      /* rotateY angle + transform-origin are set inline by timeline.js
+         (CARD_SWIVEL_DEG/swivelPivotPx), not fixed here — the rotation
+         pivot is one shared absolute height across all tiers, which CSS's
+         `%` can't express (it's relative to the element's own box).
+         perspective-origin (on .card, the parent) is set at the same call
+         site and must match this same pivot. */
       transition: left 0.3s, top 0.3s, width 0.3s, height 0.3s;
       box-shadow: 2px 4px 14px rgba(0,0,0,0.45);
     }
     .card.earned-high .card-face { border-width: 2px; }
-    /* Stage 4 (2026-08-12): visual demotion for LOW-tier deck cards — a
-       vertical scrim, transparent at top fading to dark at bottom, so a
-       LOW card reads as less important at a glance without hiding it
-       behind an interactive collapse (see CARD_STEP_LOW's own comment in
-       timeline.js for the companion X-spacing half of this same goal).
-       ::after (not a real element) so it's free positioning-wise — paints
-       above .card-img in the same stacking context, no z-index needed.
-       pointer-events: none so it never blocks the card's own click/hover.
-       Deck-only: suppressed on the expanded card (.card.expanded, toggled
-       in paintCards alongside the close-button/info-overlay reveal) —
-       once you've committed to a card by clicking, demoting it further
-       doesn't serve the "browse the deck" goal this is for, same
-       reasoning cardHoverText already uses. */
-    .card.tier-low .card-face::after {
-      content: "";
-      position: absolute;
-      inset: 0;
-      background: linear-gradient(to bottom, transparent, rgba(0,0,0,0.55));
-      pointer-events: none;
+    /* Gap-card highlight (2026-08-15, handoff-disambiguation): the card
+       currently in the gap (key === gapKey, see applyCardTransform) is the
+       one a click acts on, but at rest it looked identical to piled cards —
+       only its X position differed. Two-part treatment because page
+       content (screenshots) can be near-white or near-black: a dark navy
+       border (GAP_ACTIVE_BORDER, timeline.js) reads against light pages,
+       a bright blue glow carries it against dark ones — either alone can
+       vanish depending on the page.
+       border-WIDTH + box-shadow are safe as a plain CSS class rule (never
+       JS-inline-written). border-COLOR is NOT set here — face.style.
+       borderColor IS inline-written every repaint (TIER_RIM/EARNED_RIM)
+       and every per-frame gap update, and an inline style always beats a
+       class selector regardless of specificity, so a CSS color rule here
+       would silently never win (this is why the first cut, plain red,
+       never showed up) — applyCardTransform sets GAP_ACTIVE_BORDER inline
+       instead. No transition on either: must read correctly even
+       mid-riffle, when gapKey can step every ~10px of cursor travel —
+       instant swap, no ease. */
+    .card.gap-active .card-face {
+      border-width: 2px;
+      /* Blur radius added to the inner layer (was 0 0 0 3px, a hard-edged
+         ring with no feather) so the glow reads as diffuse light around the
+         card rather than a second stacked border line. */
+      box-shadow: 0 0 10px 2px rgba(64, 145, 255, 0.85), 0 4px 26px 4px rgba(64, 145, 255, 0.5);
     }
-    .card.tier-low.expanded .card-face::after { display: none; }
+    /* .tier-low is still toggled in paintCards but unstyled — the
+       demotion scrim it used to drive was removed 2026-08-15. */
     .card-img {
       position: absolute;
       inset: 0;
@@ -589,14 +611,20 @@
     <span class="note" id="count">loading…</span>
     <button id="ribbon-mode-toggle">Classic view</button>
     <button id="scores">Score table</button>
+    <!-- "Clear data" (FocusStream: clears chrome.storage.local) removed —
+         no local extension storage here to clear; SQLite is the store and
+         is meant to keep accumulating. See dashboard.js header comment. -->
   </header>
   <div id="week-strip" hidden></div>
   <div id="ribbon-wrap">
     <div id="ribbon"></div>
     <div id="ribbon-empty" hidden>No sessions on this day.</div>
   </div>
+  <!-- ../shared/transit.js in FocusStream (Chrome extension layout) —
+       flattened to a sibling here since this fork has no shared/ sibling
+       dir of its own (see PHASES.md Phase 5 fork notes). -->
   <script src="transit.js"></script>
-  <script src="timeline.js"></script>
-  <script src="dashboard.js"></script>
+  <script type="module" src="timeline.js"></script>
+  <script type="module" src="dashboard.js"></script>
 </body>
 </html>
