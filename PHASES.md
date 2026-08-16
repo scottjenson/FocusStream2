@@ -211,6 +211,43 @@ the Phase 3 view.
 - A borderless/floating panel window, shown on trigger, hidden on release or
   dismiss, hosting the Phase 3 `WKWebView` view.
 
+**Progress (2026-08-16): hotkey + panel mechanics confirmed working,
+static placeholder content only.**
+
+- **Hotkey (`HotkeyWatcher.swift`): Control+Option+Command+H.** Chosen and
+  discussed 2026-08-16 — deliberately a separate, dedicated `CGEventTap`
+  from `EventCounter`'s (main.swift), not a branch on the shared one:
+  `EventCounter` is `.listenOnly` by design (must never consume/alter
+  events, a passive counter); the hotkey needs to *consume* the chord
+  (`.defaultTap`, returns `nil` on match) so it doesn't leak into whatever
+  app is frontmost, and keeping the two taps separate means a bug in
+  hotkey matching can't affect the signal-counting the rest of the app
+  depends on. Verified live: 12/12 presses logged with no misses and no
+  leakage into the two frontmost apps tested against.
+- **Panel (`OverlayPanel.swift`): `NSPanel` + `.nonactivatingPanel` +
+  `.floating` level**, hosting a `WKWebView`, centered on whichever screen
+  the cursor is on (not the main window's screen — matters for a
+  global-hotkey overlay). Hotkey toggles show/hide. Confirmed working live.
+- **Content is a static placeholder string** (`OverlayPanel.swift`'s
+  `placeholderHTML`) — deliberately, to prove the hotkey/panel/webview-
+  hosting mechanics in isolation before any rendering-code complexity
+  (Phase 5's fork/audit work) gets anywhere near it.
+
+**Not yet built / open questions carried forward:**
+- **Real content.** Wiring FocusStream's (forked) rendering code into this
+  panel is Phase 5 work, not Phase 4 — see Phase 5 below. Once it lands,
+  this phase's "does the webview reload each time it's shown, or stay warm
+  and get pushed fresh data" question (raised 2026-08-15, still
+  undecided) becomes live — it's the same bridge-design question as
+  Phase 5's 5c (native reopen bridge), worth deciding once for both rather
+  than twice.
+- **Panel polish untouched:** no dismiss-on-click-outside or Escape-key
+  handling yet; multi-monitor/Spaces behavior beyond cursor-screen
+  centering unexercised; whether `.nonactivatingPanel` (chosen so the
+  overlay doesn't steal focus for a glance-and-dismiss feel) still behaves
+  correctly once the content inside is actually clickable (a static
+  placeholder can't test this) is unverified.
+
 **Validation gate:** N/A — this is the last phase. Success here *is* the
 research question answered: is a system-wide, intent-weighted "what have I
 been doing" overlay actually a good idea, assuming Phases 0–3 held up on
@@ -218,17 +255,76 @@ their own terms.
 
 ---
 
-## Phase 5 (proposed, not yet planned) — Bring web rendering into this repo
+## Phase 5 — Bring web rendering into this repo
 
 Raised 2026-08-14: if Phase 3's combined-data model proves out, the natural
 next step is to move FocusStream's web rendering code (`dashboard/`,
 `timeline.js`, scoring) into this project directly, rather than continuing
 to treat it as an external, spike-only dependency — making the display
-properly interactive instead of a static JSON-dump spike. Not scoped or
-planned yet; revisit once Phase 3's gate is actually closed. Also revives
-the deferred repo-ownership question (fork `timeline.js` here vs. keep it
-canonical in FocusStream under that repo's spec-first rules) — see
-`session-block-data-clashes` memory.
+properly interactive instead of a static JSON-dump spike.
+
+**Decision (2026-08-16, Scott's call): hard fork, not shared/reused code.**
+`timeline.js`/`dashboard.js` become this project's own files, copied in and
+maintained here, not an external dependency FocusStream continues to own.
+
+**Why fork, not reuse:** an audit of `timeline.js`/`dashboard.js` (24 call
+sites reading URL/title/tabId/openerTabId or calling `hostOf()`/
+`siteNameOf()`) found that web-vs-app differences aren't a few isolated
+branches — nearly every identity-bearing code path (grouping key, display
+name, reopen target, tab/opener tree) needs source-aware handling. Keeping
+that shared with FocusStream would mean every future app-driven change
+either threads a `source` branch through code FocusStream's own spec-first
+process governs, or keeps quietly relaxing that process the way the Phase 2
+dual-write already did — eroding the "FocusStream stays a standalone
+extension" goal a second time, in the same direction. Forking stops that
+erosion: FocusStream's rendering code no longer needs to know this project
+exists, matching (mostly) how its capture code already doesn't once the
+dual-write is in place.
+
+**Known cost, accepted:** no automatic convergence. Bugfixes/scoring tuning
+made in FocusStream's `timeline.js` after the fork point won't propagate
+here. FocusStream's `siteNameOf()` in particular is still actively tuned
+(dated comments through 2026-08-02) — expect real drift over time, not a
+one-time cost. No sync mechanism planned yet; revisit periodically
+(manually diff and port web-side fixes) if drift starts costing real bugs,
+rather than building sync machinery preemptively.
+
+**Sequencing:** fork happens first, before any source-aware branching work
+(5b below) — branching a file you're about to fork means redoing that work
+twice. Copy `dashboard/` into this repo, then edit the copy.
+
+**Scope, from the call-site audit (2026-08-15):**
+
+- **5a — Mapper fix.** Pass `document_path` through into the session JSON
+  (the live-data successor to `dump_sessions.py`'s `map_row()`, which
+  currently omits it entirely — the literal cause of "click to reopen does
+  nothing for app rows" from Phase 3). Small, unblocks nothing else, do
+  first.
+- **5b — Source-aware identity/display pass.** Branch `hostOf()`,
+  `siteNameOf()`'s call sites, admission filters (`s.url` truthiness
+  gates), and search/grouping (`dashboard.js`'s `matches()`/`byUrl`) on
+  `source`, preferring `appName`/`document_path` over URL-inference for app
+  rows. Mechanical, bounded — no open design questions, the audit is
+  effectively the ticket list. Fixing `hostOf()` and `siteNameOf()`
+  resolves most downstream call sites for free, since they're consumers of
+  those two functions' output.
+- **5c — Native reopen bridge.** New capability, not a branch:
+  `chrome.tabs.create` (the web reopen mechanism) has no native-app
+  equivalent. Needs a real webview → Swift bridge to open a document/reveal
+  a file. Scope alongside Phase 4's live-data bridge (webview reading
+  SQLite live rather than a static dump) — same mechanism shape, worth
+  building once for both.
+- **5d — Tab/opener tree question (open design decision, not yet
+  resolved).** `tabId`/`openerTabId` model real browser tab-spawn lineage;
+  native apps have no equivalent, and faking it (current spike: stable hash
+  of bundle id) doesn't approximate anything real — it just makes every
+  session of one app falsely look like one continuous chain. Needs an
+  explicit decision before 5b's chaining/merge logic is written for app
+  rows: either app sessions get no tree at all (isolated leaves — honest,
+  loses same-app chaining), or a native-appropriate tree concept gets
+  invented (e.g. chain by `document_path` equality within a time gap, as
+  the native analog of "same tab"). Discuss and decide separately — don't
+  bundle into 5b's mechanical branching.
 
 ---
 

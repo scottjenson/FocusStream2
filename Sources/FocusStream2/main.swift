@@ -523,6 +523,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var sessionManager: SessionManager!
     var lockWatcher: LockWatcher!
     var frontmostWatcher: FrontmostWatcher!
+    var hotkeyWatcher: HotkeyWatcher!
+    var overlayPanel: OverlayPanel!
     var heartbeatTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -585,6 +587,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [sessionManager] _ in
             sessionManager?.accrueHeartbeat(atMs: FrontmostWatcher.nowMs())
         }
+
+        // Phase 4 — hotkey toggles the overlay panel (static placeholder
+        // content for now; see PHASES.md).
+        overlayPanel = OverlayPanel()
+        hotkeyWatcher = HotkeyWatcher()
+        hotkeyWatcher.onTriggered = { [overlayPanel] in
+            overlayPanel?.toggle()
+        }
+        hotkeyWatcher.start()
 
         print("[NC capture] running — Ctrl-C to stop")
     }

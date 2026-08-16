@@ -9,7 +9,8 @@ let package = Package(
             name: "FocusStream2",
             path: "Sources/FocusStream2",
             linkerSettings: [
-                .linkedLibrary("sqlite3")
+                .linkedLibrary("sqlite3"),
+                .linkedFramework("WebKit") // OverlayPanel.swift (Phase 4)
             ]
         ),
         // Screenshot capture spike — see PHASES.md / DECISIONS.md.
