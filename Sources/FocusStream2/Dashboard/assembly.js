@@ -188,7 +188,9 @@ export function parseSessions(sessions, viewDayStart) {
   const from = viewDayStart;
   const to = nextDayStart(viewDayStart);
   const rootOf = treeRootsOf(sessions);
-  const inDay = sessions.filter((s) => s.endTime >= from && s.endTime < to && s.url);
+  const inDay = sessions.filter(
+    (s) => s.endTime >= from && s.endTime < to && (s.url || s.source === "app")
+  );
   const transits = inDay.filter(isTransit);
   if (transits.length) log(`transit filter dropped ${transits.length} sessions`);
   // Exit inheritance (spec §6, 2026-07-24): dropping a transit stub must
@@ -752,7 +754,7 @@ export function threadsByDay(sessions) {
   const rootOf = treeRootsOf(sessions);
   const byDay = new Map();
   for (const s of sessions) {
-    if (!s.url || isTransit(s)) continue;
+    if ((!s.url && s.source !== "app") || isTransit(s)) continue;
     const score = scoreSession(s);
     const e = {
       ...s,
@@ -908,7 +910,7 @@ export function siteNameOf(titles, host) {
 export function computeHostNames(sessions) {
   const titlesByKey = new Map();
   for (const s of sessions) {
-    if (!s.url || isTransit(s) || !s.title) continue;
+    if (isTransit(s) || !s.title) continue;
     const host = hostOf(s);
     const key = labelKeyOf(host, s.url);
     let g = titlesByKey.get(key);

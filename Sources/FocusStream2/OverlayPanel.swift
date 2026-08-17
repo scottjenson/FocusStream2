@@ -113,6 +113,44 @@ final class OverlayPanel: NSObject, WKScriptMessageHandler, WKURLSchemeHandler {
             // real native host" signal.
             serveDashboardFile(urlSchemeTask, path: url.path)
 
+        case "open":
+            // nc://open/<sessionId> — 5c native reopen bridge (PHASES.md
+            // Phase 5c). Handles BOTH web and app sessions: window.open()
+            // inside this WKWebView has no WKUIDelegate to escape it, so
+            // it just navigates the panel's own webview to the URL
+            // in-place (discovered live 2026-08-17 — a web-card click
+            // loaded Google Calendar right into the overlay). Routing
+            // both cases through NSWorkspace.shared.open here means the
+            // click always leaves the panel for real, the same way it
+            // would from an actual browser tab or Finder. Looks the
+            // target up fresh by id rather than trusting anything from
+            // the request body — the webview names WHICH session, Swift
+            // alone decides what that resolves to and whether to act on
+            // it.
+            let id = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let opened: Bool
+            switch DashboardQuery.openTarget(sessionId: id, storage: storage) {
+            case .document(let path) where !path.isEmpty:
+                opened = NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                print("[NC overlay] nc://open \(id) -> document \(path) (opened: \(opened))")
+            case .url(let urlString) where !urlString.isEmpty:
+                if let target = URL(string: urlString) {
+                    opened = NSWorkspace.shared.open(target)
+                    print("[NC overlay] nc://open \(id) -> url \(urlString) (opened: \(opened))")
+                } else {
+                    opened = false
+                    print("[NC overlay] nc://open \(id) -> malformed url \(urlString)")
+                }
+            default:
+                opened = false
+                print("[NC overlay] nc://open \(id) -> no url or document_path")
+            }
+            respond(urlSchemeTask, data: Data(#"{"opened":\#(opened)}"#.utf8), mimeType: "application/json")
+            // Opening something is a commit-and-leave action — the panel's
+            // job (glance, pick, go) is done; matches Phase 4's "borderless
+            // panel ... hidden on release or dismiss" framing.
+            if opened { hide() }
+
         default:
             urlSchemeTask.didFailWithError(URLError(.unsupportedURL))
         }
@@ -162,11 +200,18 @@ final class OverlayPanel: NSObject, WKScriptMessageHandler, WKURLSchemeHandler {
 
     func toggle() {
         if let panel, panel.isVisible {
-            panel.orderOut(nil)
-            print("[NC overlay] hidden")
+            hide()
             return
         }
         show()
+    }
+
+    // Also called after a successful nc://open (below) — opening something
+    // is a "done, get out of the way" action, same as Escape/click-outside
+    // would be once those exist (PHASES.md Phase 4 "panel polish" gap).
+    private func hide() {
+        panel?.orderOut(nil)
+        print("[NC overlay] hidden")
     }
 
     private func show() {

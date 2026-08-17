@@ -1624,7 +1624,7 @@ import {
       // (spec §6: click means "open this page" everywhere; collapse is the
       // expand bar or Escape).
       el.style.pointerEvents = s.collapsed ? "none" : "auto";
-      el.onclick = s.collapsed ? null : () => chrome.tabs.create({ url: s.e.url });
+      el.onclick = s.collapsed ? null : () => window.openSession(s.e);
     }
     for (const [key, el] of blockEls) {
       if (!seen.has(key)) {
@@ -2684,7 +2684,7 @@ import {
     el._img.onclick = (ev) => {
       if (cardEls.get(cardExpandedKey) !== el) return; // still swiveled/small: let the toggle handler run instead
       ev.stopPropagation();
-      chrome.tabs.create({ url: item.url });
+      window.openSession(item);
     };
     for (const t of cardChildRow.children) t.classList.toggle("active", Number(t.dataset.idx) === index);
   }
@@ -3056,7 +3056,7 @@ import {
         el._img.onclick = (ev) => {
           if (s.key !== cardExpandedKey) return; // still swiveled/small: let the toggle handler run instead
           ev.stopPropagation();
-          chrome.tabs.create({ url: s.e.url });
+          window.openSession(s.e);
         };
       }
     }

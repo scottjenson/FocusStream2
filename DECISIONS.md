@@ -271,3 +271,79 @@ that's acceptable vs. a browser-only pivot is Scott's call.
 
 **Standing caution:** `tccutil reset` commands are system-wide, not scoped
 to one app or test target — confirm that's intended before running one.
+
+## `app://<bundleId>` synthetic URL retired; app sessions carry a genuinely null `url`
+
+The forked `timeline.js`/`assembly.js`/`scoring.js` (Phase 5) is entirely
+URL-shaped — `hostOf()` parses `s.url` for identity, three admission
+filters in `assembly.js` gate on `s.url` truthiness. The original 5c plan
+gave every app session a fake `app://<bundleId>` URL so that code didn't
+need to change. Decided instead (2026-08-16/17 discussion) to make `url`
+genuinely `null` for app sessions and teach the few real consumers to
+handle that directly: `hostOf()` branches on `source === "app"` and
+returns `appName`; the three admission filters admit on `source === "app"`
+as an OR alongside the url check. `document_path` (already carried
+through since Phase 5a) is the real reopen target.
+
+**Why not just patch the fake URL's consumers piecemeal:** a call-site
+audit found only two real consumers of `url`-as-identity (`hostOf()`,
+downstream `assembly.js` grouping that reads its output) plus the three
+admission gates — small enough that removing the placeholder outright was
+cheaper and more honest than continuing to launder app identity through a
+fake URL string.
+
+**Deliberately NOT changed:** `tabId` — `DashboardQuery.stableTabId
+(bundleId)` still gives every app session of one app the same synthetic
+tab id, which keeps chain/container plumbing (`treeRootsOf`,
+`parseSessions`' `runTail`) *able* to treat same-app sessions as related,
+even though nothing currently exercises that path meaningfully for apps
+(see "Containers deferred for app sessions" below). Scott's call: don't
+foreclose an app-side container concept later by ripping out the one
+field a future version of that idea would need. **Accepted gap:** this
+means a transit-rejected app-session stub can still falsely
+"exit-inherit" via `parseSessions`' `runTail` `tab_closed`-succession
+logic, since all same-bundle sessions share one synthetic tabId — a real
+but currently-unobserved risk, left as-is rather than fixed.
+
+## Containers deferred for app sessions, not ruled out
+
+FocusStream's container mechanism (`spec/display.md` §6) exists to answer
+one specifically web-shaped question: did the user's actions in *other,
+spawned tabs* belong to the story of this tab (`openerTabId` lineage, the
+middle-click-batch pattern, "returning to LinkedIn"). Native apps have no
+analogous spawn-tree phenomenon — a document window doesn't "open" other
+windows the way a page opens tabs, and Phase 1's capture doesn't record
+anything like an opener edge for apps.
+
+Decided (2026-08-17, Scott's call) not to invent an app-side container
+concept now: real usage may show a genuine "leave a document, do
+something in the browser, come back" pattern worth modeling later
+(document-identity chaining within a time gap, as the native analog of
+"same tab"), but there's no data yet to design against, and forcing an
+answer now risks modeling nothing real. App sessions render today as
+Phase 5's simplest case — a thread of length 1 — same fallback the spec
+already defines for an unmerged session. `tabId` synthesis was kept intact
+specifically so this stays revisitable (see the `app://` retirement entry
+above) rather than a foreclosed dead end.
+
+## Click-to-open routes through `nc://open` for BOTH web and app sessions, not `window.open()`
+
+`window.open(url)` inside `OverlayPanel`'s `WKWebView` does not escape to
+a real browser — there's no `WKUIDelegate` implementing
+`createWebViewWith:for:windowFeatures:`, so WebKit's default behavior is
+to navigate the SAME webview to that URL in place. Found live 2026-08-17:
+clicking an expanded web card loaded Google Calendar directly into the
+overlay panel, fully interactive (real right-click context menu), instead
+of opening Safari/Chrome.
+
+Rather than add a `WKUIDelegate`/navigation-policy interception layer,
+web URLs were routed through the same `nc://open/<sessionId>` bridge
+already built for app documents (5c) — `DashboardQuery.openTarget`
+resolves a session's `url` or `document_path` fresh by id and
+`OverlayPanel` calls `NSWorkspace.shared.open` on whichever applies. One
+native "leave the panel for real" code path for both sources, rather than
+one per source. The panel also now hides itself (`orderOut`) after a
+successful open — matches Phase 4's "hidden on release or dismiss"
+framing, and since `show()` already reloads the page from scratch on
+every open, no separate state-reset (e.g. `cardExpandedKey`) was needed
+to make the next hotkey-press start clean.

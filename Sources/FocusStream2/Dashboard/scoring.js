@@ -90,7 +90,13 @@ export const bandFor = (score) =>
 
 // "www." is scan noise — stripped BEFORE hashing/grouping, so www and
 // naked variants share one identity (color, runs, labels).
+//
+// App sessions (source: "app") have no URL at all — url is genuinely
+// null, not a synthetic app://<bundleId> placeholder (retired
+// 2026-08-16; see PHASES.md Phase 5b). Their identity for display/
+// grouping is appName directly, since there is no hostname to parse.
 export function hostOf(s) {
+  if (s.source === "app") return s.appName || "";
   try {
     return new URL(s.url).hostname.replace(/^www\./, "");
   } catch {

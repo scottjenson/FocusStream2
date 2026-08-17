@@ -15,6 +15,11 @@ import Foundation
 import SQLite3
 import CryptoKit
 
+// Same binding convention as Storage.swift (kept local — that one's
+// `private`, and duplicating one constant beats widening its visibility
+// for a single call site).
+private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
 enum DashboardQuery {
     // Same deterministic-hash approach dump_sessions.py used (and the same
     // reasoning): Swift's String.hashValue is randomized per process
@@ -30,11 +35,6 @@ enum DashboardQuery {
         let bytes = Array(digest.prefix(4))
         let value = bytes.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
         return Int64(value % 0x7FFFFFFF)
-    }
-
-    private static func appURL(bundleId: String?, sessionId: String) -> String {
-        let host = (bundleId?.isEmpty == false ? bundleId! : nil) ?? "unknown-\(sessionId)"
-        return "app://\(host)"
     }
 
     // Builds the same {sessions, lockIntervals} JSON shape
@@ -68,6 +68,47 @@ enum DashboardQuery {
         return try? Data(contentsOf: path)
     }
 
+    // 5c — native reopen bridge (see PHASES.md Phase 5c/DECISIONS.md):
+    // dashboard.js's click handler can't launch anything itself — no
+    // filesystem access, and window.open() inside a WKWebView with no
+    // WKUIDelegate just navigates this SAME webview to the URL rather than
+    // escaping to a real browser (discovered live 2026-08-17: clicking a
+    // web card loaded Google Calendar right into the overlay panel).
+    // nc://open/<sessionId> is the one bridge for BOTH cases — Swift
+    // resolves the session's url/document_path fresh by id (never trusts
+    // anything the webview claims about the row, same "Swift owns the
+    // data" posture as sessionsJSON) and calls NSWorkspace.shared.open on
+    // whichever applies, so there's exactly one native "make this happen
+    // for real, outside the panel" code path rather than one per source.
+    enum OpenTarget {
+        case url(String)
+        case document(String)
+    }
+
+    static func openTarget(sessionId: String, storage: Storage) -> OpenTarget? {
+        guard sessionId.allSatisfy({ $0.isHexDigit || $0 == "-" }), !sessionId.isEmpty else {
+            return nil
+        }
+        return storage.withConnection { db -> OpenTarget? in
+            let sql = "SELECT url, document_path FROM sessions WHERE id = ? LIMIT 1;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, sessionId, -1, SQLITE_TRANSIENT)
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            // document_path wins when both are somehow present — an app
+            // session should never have a real url, but if it did, "open
+            // the document" is still the more specific/correct action.
+            if sqlite3_column_type(stmt, 1) != SQLITE_NULL, let cStr = sqlite3_column_text(stmt, 1) {
+                return .document(String(cString: cStr))
+            }
+            if sqlite3_column_type(stmt, 0) != SQLITE_NULL, let cStr = sqlite3_column_text(stmt, 0) {
+                return .url(String(cString: cStr))
+            }
+            return nil
+        }
+    }
+
     // MARK: - Row mapping
 
     private static func mapSessionRow(_ stmt: OpaquePointer?) -> [String: Any] {
@@ -83,7 +124,7 @@ enum DashboardQuery {
             "paste": columnInt(stmt, "paste"),
         ]
 
-        var url: String
+        var url: String?
         var title: String?
         var favIconUrl: String?
         var tabId: Int64?
@@ -99,7 +140,13 @@ enum DashboardQuery {
             appName = nil
         } else {
             let bundleId = columnText(stmt, "bundle_id")
-            url = appURL(bundleId: bundleId, sessionId: id)
+            // No synthetic app://<bundleId> URL (retired 2026-08-16 — see
+            // PHASES.md Phase 5b/DECISIONS.md). App sessions genuinely
+            // have no URL; url stays nil and appName carries identity
+            // instead. tabId/treeId stay app-session-inert below, same as
+            // before — this only changes what url reports, not the
+            // (already-unused-for-apps) tab-tree fields.
+            url = nil
             appName = columnText(stmt, "app_name")
             let windowTitle = columnText(stmt, "window_title")
             // Same brand-embedding as dump_sessions.py: gives app titles
@@ -119,7 +166,7 @@ enum DashboardQuery {
         var row: [String: Any] = [
             "id": id,
             "source": source,
-            "url": url,
+            "url": url as Any,
             "title": title as Any,
             "favIconUrl": favIconUrl as Any,
             "appName": appName as Any,

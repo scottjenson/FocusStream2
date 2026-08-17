@@ -212,7 +212,8 @@ the Phase 3 view.
   dismiss, hosting the Phase 3 `WKWebView` view.
 
 **Progress (2026-08-16): hotkey + panel mechanics confirmed working,
-static placeholder content only.**
+static placeholder content only at the time.** (Superseded by Phase 5 —
+see below; kept here as the mechanics story, not the content story.)
 
 - **Hotkey (`HotkeyWatcher.swift`): Control+Option+Command+H.** Chosen and
   discussed 2026-08-16 — deliberately a separate, dedicated `CGEventTap`
@@ -228,25 +229,26 @@ static placeholder content only.**
   `.floating` level**, hosting a `WKWebView`, centered on whichever screen
   the cursor is on (not the main window's screen — matters for a
   global-hotkey overlay). Hotkey toggles show/hide. Confirmed working live.
-- **Content is a static placeholder string** (`OverlayPanel.swift`'s
-  `placeholderHTML`) — deliberately, to prove the hotkey/panel/webview-
-  hosting mechanics in isolation before any rendering-code complexity
-  (Phase 5's fork/audit work) gets anywhere near it.
+- ~~Content is a static placeholder string~~ — **superseded 2026-08-16/17
+  by Phase 5.** The panel now hosts the real forked dashboard
+  (`Sources/FocusStream2/Dashboard/`) over the `nc://` live-data bridge;
+  `placeholderHTML` no longer exists in `OverlayPanel.swift`. See Phase 5
+  below for what's actually rendering and what click-to-open does.
 
-**Not yet built / open questions carried forward:**
-- **Real content.** Wiring FocusStream's (forked) rendering code into this
-  panel is Phase 5 work, not Phase 4 — see Phase 5 below. Once it lands,
-  this phase's "does the webview reload each time it's shown, or stay warm
-  and get pushed fresh data" question (raised 2026-08-15, still
-  undecided) becomes live — it's the same bridge-design question as
-  Phase 5's 5c (native reopen bridge), worth deciding once for both rather
-  than twice.
+**Resolved (was "not yet built" here, landed in Phase 5):**
+- **Real content:** done — see Phase 5.
+- **Reload vs. stay-warm:** decided — `OverlayPanel.show()` reloads the
+  webview from scratch on every hotkey trigger rather than staying warm;
+  same mechanism answers this for both the live-data path (5a) and the
+  reopen bridge (5c).
+
+**Still open / not yet built (unaffected by Phase 5):**
 - **Panel polish untouched:** no dismiss-on-click-outside or Escape-key
   handling yet; multi-monitor/Spaces behavior beyond cursor-screen
-  centering unexercised; whether `.nonactivatingPanel` (chosen so the
-  overlay doesn't steal focus for a glance-and-dismiss feel) still behaves
-  correctly once the content inside is actually clickable (a static
-  placeholder can't test this) is unverified.
+  centering unexercised. `.nonactivatingPanel` behavior with real
+  clickable content is now exercisable (Phase 5 content is real and
+  interactive) but hasn't been deliberately re-checked against that
+  question since content landed.
 
 **Validation gate:** N/A — this is the last phase. Success here *is* the
 research question answered: is a system-wide, intent-weighted "what have I
@@ -309,39 +311,59 @@ a useful fixture.
 
 **Scope, from the call-site audit (2026-08-15):**
 
-- **5a — Live data path.** `Sources/Dashboard/` currently has no data
-  source at all (the JSON-dump path it was fed from is deleted). Needs a
-  replacement that includes `document_path` (the mapper never carried it —
-  the literal cause of "click to reopen does nothing for app rows" from
-  Phase 3) and, per Phase 4's still-open question, a decision on whether
-  the webview reloads/re-dumps on each hotkey trigger or stays warm and
-  gets pushed fresh data — this is the same bridge-design question as 5c
-  below, worth deciding once for both rather than twice.
-- **5b — Source-aware identity/display pass.** Branch `hostOf()`,
-  `siteNameOf()`'s call sites, admission filters (`s.url` truthiness
-  gates), and search/grouping (`dashboard.js`'s `matches()`/`byUrl`) on
-  `source`, preferring `appName`/`document_path` over URL-inference for app
-  rows. Mechanical, bounded — no open design questions, the audit is
-  effectively the ticket list. Fixing `hostOf()` and `siteNameOf()`
-  resolves most downstream call sites for free, since they're consumers of
-  those two functions' output.
-- **5c — Native reopen bridge.** New capability, not a branch:
-  `chrome.tabs.create` (the web reopen mechanism) has no native-app
-  equivalent. Needs a real webview → Swift bridge to open a document/reveal
-  a file. Scope alongside Phase 4's live-data bridge (webview reading
-  SQLite live rather than a static dump) — same mechanism shape, worth
-  building once for both.
-- **5d — Tab/opener tree question (open design decision, not yet
-  resolved).** `tabId`/`openerTabId` model real browser tab-spawn lineage;
-  native apps have no equivalent, and faking it (current spike: stable hash
-  of bundle id) doesn't approximate anything real — it just makes every
-  session of one app falsely look like one continuous chain. Needs an
-  explicit decision before 5b's chaining/merge logic is written for app
-  rows: either app sessions get no tree at all (isolated leaves — honest,
-  loses same-app chaining), or a native-appropriate tree concept gets
-  invented (e.g. chain by `document_path` equality within a time gap, as
-  the native analog of "same tab"). Discuss and decide separately — don't
-  bundle into 5b's mechanical branching.
+- **5a — Live data path. Done (2026-08-16).** `DashboardQuery.swift`
+  answers `nc://sessions` with a live SQLite query per request (no JSON
+  file, no staleness question) — see that file and `OverlayPanel.swift`.
+  `document_path` is carried through. The webview reloads fresh from
+  `nc://dashboard/index.html` on every hotkey show rather than staying
+  warm (`OverlayPanel.show()`) — answers Phase 4's "reload vs. stay warm"
+  question for both this and 5c by the same mechanism.
+- **5b — Source-aware identity/display pass. Partially done.** `hostOf()`
+  now branches on `source === "app"` and returns `appName` directly; the
+  three `s.url`-truthiness admission gates in `assembly.js` now also admit
+  on `source === "app"`; search (`dashboard.js`'s `matches()`/
+  `groupResults()`) groups app rows by `documentPath`/id instead of a
+  null `url`. `app://<bundleId>` (the placeholder this was all originally
+  scoped to route around) is retired entirely — see DECISIONS.md. **Not
+  done:** `siteNameOf()`'s own call sites weren't separately audited this
+  pass (they consume `hostOf()`'s output, which is now source-aware, so
+  most are believed fine by construction, but this wasn't exhaustively
+  re-verified against the current fork's module split).
+- **5c — Native reopen bridge. Done (2026-08-17).** `nc://open/<sessionId>`
+  (`OverlayPanel.swift` + `DashboardQuery.openTarget`) resolves a
+  session's `url` or `document_path` fresh by id and calls
+  `NSWorkspace.shared.open` — used for BOTH web and app sessions, not just
+  app ones as originally scoped: `window.open()` inside this project's
+  `WKWebView` turned out not to escape to a real browser at all (no
+  `WKUIDelegate` registered — it just navigated the overlay's own webview
+  in place, discovered live when a web-card click loaded Google Calendar
+  into the panel). The panel now also hides itself after a successful
+  open. `dashboard.js`'s `window.openSession(session)` replaces the old
+  `chrome.tabs.create({url})` shim entirely — see DECISIONS.md for both
+  findings. Confirmed working live for both web and app cards.
+- **5d — Tab/opener tree question: decided (2026-08-17) — deferred, not
+  resolved, on purpose.** Read against FocusStream's own `spec/display.md`
+  §6: containers exist to answer a specifically web-shaped question (tab
+  **spawn lineage** — `openerTabId`, the middle-click-batch pattern), which
+  native apps have no analog of. Scott's call: don't invent an app-side
+  container concept without real usage data to design against — a
+  "leave a document, browse, come back" pattern may turn out to matter,
+  but isn't assumed. App sessions render as Phase 5's simplest case (a
+  thread of length 1) for now. `tabId` synthesis (`stableTabId`) was
+  deliberately left in place so this stays revisitable rather than
+  foreclosed — see DECISIONS.md, "Containers deferred for app sessions."
+
+**Status (2026-08-17): core loop closed, not formally gated.** The panel
+shows live data (5a) for both sources in one stream, and clicking any
+card — web or app — opens the right thing externally and closes the
+panel (5c), confirmed live by Scott for both. 5b is real but partial
+(the two admission/identity fixes that were actually blocking are done;
+a full re-audit of every `siteNameOf()` call site against the current
+module split was not redone). 5d is a deliberate, documented deferral,
+not a gap to close later by default — revisit only if real usage data
+argues for it. No remaining known-broken behavior as of this status line;
+next work here is either the unaudited 5b tail or moving to a genuinely
+new phase, not finishing something left half-done.
 
 ---
 

@@ -14,17 +14,23 @@
 //   "TypeError: Load failed". XMLHttpRequest does not have this problem,
 //   so both data loads here use XHR instead of fetch.
 // - window.chrome is a small shim (below) covering just what timeline.js
-//   actually calls: storage.local.get(["snap:<id>", ...]) for snapshot
-//   images (resolved against nc://snapshot/<id>, not chrome.storage) and
-//   tabs.create({url}) for click-to-reopen (window.open for web sessions;
-//   app sessions carry a synthetic app://<bundleId> url and no-op for now
-//   — real native "open this document" is 5c, not yet built).
+//   still calls through it: storage.local.get(["snap:<id>", ...]) for
+//   snapshot images, resolved against nc://snapshot/<id> instead of
+//   chrome.storage. Click-to-open is NOT a chrome.tabs shim — timeline.js
+//   calls window.openSession(session) directly (below): web sessions open
+//   via window.open(s.url); app sessions have no url at all (the earlier
+//   synthetic app://<bundleId> placeholder was retired 2026-08-16 — see
+//   DECISIONS.md) and open via nc://open/<id>, which resolves
+//   document_path server-side and calls NSWorkspace.shared.open (5c,
+//   PHASES.md Phase 5c).
 // - No "Clear data" button, no chrome.storage.onChanged listener: there's
 //   no local extension storage here to clear or watch: SQLite is the
 //   store, and it's supposed to just keep accumulating.
 // - Score table gained a "source" column (app vs web) so mixed data is
 //   easy to eyeball while validating the model; displayHost() prefers the
-//   app-side appName field over hostOf()'s bundle-id (see that function).
+//   app-side appName field over hostOf()'s bundle-id (see that function;
+//   as of 2026-08-16 hostOf() itself already returns appName for app rows,
+//   so this fallback is now redundant but harmless — left as-is).
 // timeline.js/scoring.js/assembly.js/transit.js are untouched forks —
 // don't add source-of-truth logic here that belongs in the audited
 // call-site work (PHASES.md Phase 5, 5b) instead.
@@ -91,8 +97,11 @@ async function resolveSnap(id) {
   }
 }
 
-// Minimal chrome.storage.local.get(["snap:id", ...]) / chrome.tabs.create
-// stand-in — enough for what timeline.js actually calls.
+// Minimal chrome.storage.local.get(["snap:id", ...]) stand-in — enough for
+// what timeline.js still calls (snapshot lookups only; click-to-open is
+// openSession() below, not a chrome.tabs shim — this project's click
+// handlers call it directly rather than pretending to be the real Chrome
+// extension API, since there's no Chrome API to actually mimic here).
 window.chrome = {
   storage: {
     local: {
@@ -107,21 +116,27 @@ window.chrome = {
       },
     },
   },
-  // Click-to-open: web sessions have a real URL and open fine. App
-  // sessions carry a synthetic app://<bundleId> url — window.open on that
-  // just fails silently, which is an acceptable no-op for now (real
-  // native "open this document" via document_path is 5c, not yet built —
-  // see PHASES.md Phase 5).
-  tabs: {
-    create({ url }) {
-      if (url.startsWith("app://")) {
-        log(`click on app session (${url}) — no native open yet (5c)`);
-        return;
-      }
-      window.open(url, "_blank", "noopener");
-    },
-  },
 };
+
+// Click-to-open (5c, PHASES.md Phase 5c): routes through nc://open/<id>
+// for BOTH web and app sessions — window.open() doesn't work here.
+// Discovered live 2026-08-17: this WKWebView has no WKUIDelegate, so
+// window.open(url) doesn't escape to a real browser at all — it just
+// navigates THIS panel's own webview to the url in place (a web-card
+// click loaded Google Calendar right into the overlay). Swift resolves
+// url vs. documentPath itself (DashboardQuery.openTarget) and calls
+// NSWorkspace.shared.open either way, then hides the panel — JS just
+// names which session, same "Swift owns the data" posture as every other
+// nc:// call here. Fire-and-forget: nothing here waits on the response.
+window.openSession = function openSession(s) {
+  if (!s || !s.id) return;
+  // fetch() against nc:// silently fails in WKWebView (see file-header
+  // note) — use XHR like every other nc:// call in this file.
+  const xhr = new XMLHttpRequest();
+  xhr.open("GET", `nc://open/${s.id}`);
+  xhr.onerror = () => log(`nc://open failed for ${s.id}`);
+  xhr.send();
+}
 
 async function loadData() {
   // nc://sessions — a custom WKURLSchemeHandler (OverlayPanel.swift)
@@ -171,21 +186,31 @@ async function render() {
   const resultsEl = document.getElementById("search-results");
 
   function matches(session, words) {
-    const hay = `${session.title || ""} ${session.url || ""} ${session.pageText || ""}`.toLowerCase();
+    const hay = `${session.title || ""} ${session.url || ""} ${session.documentPath || ""} ${session.pageText || ""}`.toLowerCase();
     return words.every((w) => hay.includes(w));
   }
 
+  // Group key: url for web sessions (unchanged); app sessions have no url
+  // (app:// retired 2026-08-16 — see DECISIONS.md), so they group by
+  // documentPath instead, falling back to id for the rare app session with
+  // neither (keeps every such row its own group rather than merging under
+  // one shared null/undefined key).
+  function groupKeyOf(s) {
+    return s.url || s.documentPath || s.id;
+  }
+
   function groupResults(sessionList) {
-    const byUrl = new Map();
+    const byKey = new Map();
     for (const s of sessionList) {
-      if (!byUrl.has(s.url)) byUrl.set(s.url, new Map());
-      const byTitle = byUrl.get(s.url);
-      const t = s.title || s.url;
+      const key = groupKeyOf(s);
+      if (!byKey.has(key)) byKey.set(key, new Map());
+      const byTitle = byKey.get(key);
+      const t = s.title || key;
       const prev = byTitle.get(t);
       if (!prev || s.endTime > prev.endTime) byTitle.set(t, s);
     }
     const rows = [];
-    for (const byTitle of byUrl.values()) rows.push(...byTitle.values());
+    for (const byTitle of byKey.values()) rows.push(...byTitle.values());
     rows.sort((a, b) => b.endTime - a.endTime);
     return rows;
   }
@@ -209,14 +234,19 @@ async function render() {
       resultsEl.appendChild(empty);
     } else {
       for (const s of rows.slice(0, 20)) {
+        // A plain <a href> can't represent an app row (no url to point
+        // at — app:// retired 2026-08-16), so every result routes through
+        // openSession() the same way ribbon clicks do, web and app alike.
         const a = document.createElement("a");
         a.className = "sr-row";
-        a.href = s.url;
-        a.target = "_blank";
-        a.rel = "noopener";
+        a.href = s.url || "#";
+        a.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          window.openSession(s);
+        });
         const title = document.createElement("div");
         title.className = "sr-title";
-        title.textContent = s.title || s.url;
+        title.textContent = s.title || s.url || s.documentPath || "";
         const meta = document.createElement("div");
         meta.className = "sr-meta";
         meta.textContent = `${displayHost(s)} — ${relTime(s.endTime)}`;
